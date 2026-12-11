@@ -734,6 +734,399 @@ class CommandLineTests(unittest.TestCase):
         self.assertNotIn("feat/x", branches)
 
 
+class PromoteAndLandTests(CommandLineTests):
+    """End-to-end promote and land flows against real bare git repos and a
+    stateful gh stand-in that mirrors GitHub's branch-push auto-merge rules."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, sync, "PR_SYNC_POLL_DELAYS", sync.PR_SYNC_POLL_DELAYS)
+        sync.PR_SYNC_POLL_DELAYS = (0.0, 0.0)
+        self.prs = {}
+        self.next_pr = 1
+        self.gh_patcher = patch.object(sync, "gh", side_effect=self.fake_gh)
+        self.gh_patcher.start()
+        self.addCleanup(self.gh_patcher.stop)
+
+    def bare_for_host(self, host):
+        return self.helix if host == "helix.invalid" else self.gsa
+
+    def bare_rev(self, bare, ref):
+        completed = subprocess.run(
+            ["git", f"--git-dir={bare}", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return completed.stdout.strip() if completed.returncode == 0 else None
+
+    def bare_is_ancestor(self, bare, anc, desc):
+        completed = subprocess.run(
+            ["git", f"--git-dir={bare}", "merge-base", "--is-ancestor", anc, desc],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return completed.returncode == 0
+
+    def refresh_repo_prs(self, host, slug):
+        bare = self.bare_for_host(host)
+        for pr in self.prs.get((host, slug), []):
+            if pr["state"] != "OPEN" or pr.get("isCrossRepository"):
+                continue
+            head_tip = self.bare_rev(bare, f"refs/heads/{pr['headRefName']}")
+            if head_tip:
+                pr["headRefOid"] = head_tip
+            base_tip = self.bare_rev(bare, f"refs/heads/{pr['baseRefName']}")
+            if (
+                base_tip
+                and base_tip != pr["_base_at_open"]
+                and self.bare_is_ancestor(bare, pr["headRefOid"], base_tip)
+            ):
+                pr["state"] = "MERGED"
+                pr["mergedAt"] = "2026-12-11T12:00:00Z"
+                pr["mergeCommit"] = {"oid": base_tip}
+
+    def open_fake_pr(
+        self,
+        host,
+        slug,
+        branch,
+        base="master",
+        title="Change",
+        body="Details",
+        is_cross_repo=False,
+        head_oid=None,
+    ):
+        bare = self.bare_for_host(host)
+        resolved_head = head_oid or self.bare_rev(bare, f"refs/heads/{branch}")
+        assert resolved_head, f"missing branch {branch} on {bare}"
+        base_tip = self.bare_rev(bare, f"refs/heads/{base}")
+        number = self.next_pr
+        self.next_pr += 1
+        pr = {
+            "number": number,
+            "state": "OPEN",
+            "title": title,
+            "body": body,
+            "headRefName": branch,
+            "headRefOid": resolved_head,
+            "baseRefName": base,
+            "isCrossRepository": is_cross_repo,
+            "mergeCommit": None,
+            "mergedAt": None,
+            "url": f"https://{host}/{slug}/pull/{number}",
+            "comments": [],
+            "_base_at_open": base_tip,
+        }
+        self.prs.setdefault((host, slug), []).append(pr)
+        return pr
+
+    def perform_helix_merge(self, pr, strategy):
+        work = self.root / f"merge-{pr['number']}"
+        run(["git", "clone", "-q", "-b", pr["baseRefName"], str(self.helix), str(work)])
+        run(["git", "config", "user.email", "t@example.invalid"], cwd=work)
+        run(["git", "config", "user.name", "Test"], cwd=work)
+        run(["git", "fetch", "-q", "origin", pr["headRefName"]], cwd=work)
+        if strategy == "squash":
+            run(["git", "merge", "-q", "--squash", "FETCH_HEAD"], cwd=work)
+            run(["git", "commit", "-qm", f"{pr['title']} (#{pr['number']})"], cwd=work)
+        elif strategy == "rebase":
+            run(["git", "checkout", "-q", "-B", "rebased", "FETCH_HEAD"], cwd=work)
+            run(["git", "rebase", "-q", f"origin/{pr['baseRefName']}"], cwd=work)
+            run(["git", "checkout", "-q", pr["baseRefName"]], cwd=work)
+            run(["git", "merge", "-q", "--ff-only", "rebased"], cwd=work)
+        else:
+            run(
+                [
+                    "git",
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    f"Merge pull request #{pr['number']}",
+                    "FETCH_HEAD",
+                ],
+                cwd=work,
+            )
+        run(["git", "push", "-q", "origin", pr["baseRefName"]], cwd=work)
+        merged_tip = self.bare_rev(self.helix, f"refs/heads/{pr['baseRefName']}")
+        pr["state"] = "MERGED"
+        pr["mergedAt"] = "2026-12-11T12:00:00Z"
+        pr["mergeCommit"] = {"oid": merged_tip}
+
+    def fake_gh(self, args, host, cwd=None, timeout=None):
+        def flag(name):
+            return args[args.index(name) + 1] if name in args else None
+
+        slug = flag("--repo")
+        self.refresh_repo_prs(host, slug)
+        bucket = self.prs.setdefault((host, slug), [])
+
+        if args[:2] == ["pr", "view"]:
+            number = int(args[2])
+            for pr in bucket:
+                if pr["number"] == number:
+                    return 0, json.dumps(pr)
+            return 1, f"pull request #{number} not found"
+
+        if args[:2] == ["pr", "list"]:
+            state_filter = (flag("--state") or "open").upper()
+            head_filter = flag("--head")
+            matched = []
+            for pr in bucket:
+                if head_filter and pr["headRefName"] != head_filter:
+                    continue
+                if state_filter != "ALL" and pr["state"] != state_filter:
+                    continue
+                matched.append(pr)
+            return 0, json.dumps(matched)
+
+        if args[:2] == ["pr", "create"]:
+            pr = self.open_fake_pr(
+                host,
+                slug,
+                branch=flag("--head"),
+                base=flag("--base"),
+                title=flag("--title"),
+                body=flag("--body") or "",
+            )
+            return 0, pr["url"]
+
+        if args[:2] == ["pr", "merge"]:
+            number = int(args[2])
+            expected = flag("--match-head-commit")
+            strategy = (
+                "squash"
+                if "--squash" in args
+                else "rebase"
+                if "--rebase" in args
+                else "merge"
+            )
+            for pr in bucket:
+                if pr["number"] == number:
+                    if expected and pr["headRefOid"] != expected:
+                        return 1, "head commit changed"
+                    self.perform_helix_merge(pr, strategy)
+                    return 0, f"Merged #{number}"
+            return 1, f"pull request #{number} not found"
+
+        if args[:2] == ["pr", "close"]:
+            number = int(args[2])
+            comment = flag("--comment")
+            for pr in bucket:
+                if pr["number"] == number:
+                    pr["state"] = "CLOSED"
+                    if comment:
+                        pr["comments"].append(comment)
+                    return 0, f"Closed #{number}"
+            return 1, f"pull request #{number} not found"
+
+        raise AssertionError(f"unexpected gh call: {args}")
+
+    def push_feature_to_gsa(self, branch="feat/change", filename="feature.txt", content="v1\n"):
+        work = self.root / f"dev-{branch.replace('/', '-')}-{len(content)}"
+        run(["git", "clone", "-q", str(self.gsa), str(work)])
+        run(["git", "config", "user.email", "t@example.invalid"], cwd=work)
+        run(["git", "config", "user.name", "Test"], cwd=work)
+        checkout = ["-b", branch] if not self.bare_rev(self.gsa, f"refs/heads/{branch}") else [branch]
+        run(["git", "checkout", "-q", *checkout], cwd=work)
+        (work / filename).write_text(content, encoding="utf-8")
+        run(["git", "add", "."], cwd=work)
+        run(["git", "commit", "-qm", f"update {filename}"], cwd=work)
+        run(["git", "push", "-q", "origin", branch], cwd=work)
+        return self.bare_rev(self.gsa, f"refs/heads/{branch}")
+
+    def test_default_repos_file_and_short_repo_filter(self):
+        cfg_dir = self.home / ".config" / "helix-mirror"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "repos.txt").write_text("ORG/app=app\n", encoding="utf-8")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = sync.main(
+                [
+                    "status",
+                    "--into",
+                    str(self.into),
+                    "--source-host",
+                    "helix.invalid",
+                    "--dest-host",
+                    "github.invalid",
+                    "--dest-org",
+                    "GSA",
+                    "--repo",
+                    "app",
+                ]
+            )
+        self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+        self.assertIn("OK    app", stdout.getvalue() + stderr.getvalue())
+
+    def test_promote_pushes_without_local_branch_and_is_idempotent(self):
+        self.invoke("status")
+        head1 = self.push_feature_to_gsa("feat/nac", "nac.txt", "line1\n")
+        gsa_pr = self.open_fake_pr(
+            "github.invalid", "GSA/app", "feat/nac", title="Map line field", body="PR body"
+        )
+
+        # Ensure the local working clone does NOT have a local feat/nac branch.
+        local_heads = run(
+            ["git", "for-each-ref", "--format=%(refname)", "refs/heads"],
+            cwd=self.into / "app",
+        )
+        self.assertNotIn("refs/heads/feat/nac", local_heads)
+
+        code, stdout, stderr = self.invoke_streams(
+            "promote", "--gsa-pr", str(gsa_pr["number"]), "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["pull_request"], "created")
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head1)
+        helix_pr_num = payload["helix_pr"]
+        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
+        self.assertEqual(helix_pr["number"], helix_pr_num)
+        self.assertEqual(helix_pr["title"], "Map line field")
+        self.assertEqual(helix_pr["body"], "PR body")
+
+        # Push a second commit to GSA PR and re-promote: fast-forwards Helix PR without duplicating it.
+        head2 = self.push_feature_to_gsa("feat/nac", "nac.txt", "line1\nline2\n")
+        code, stdout, stderr = self.invoke_streams(
+            "promote", "--gsa-pr", str(gsa_pr["number"]), "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload2 = json.loads(stdout)[0]
+        self.assertEqual(payload2["pull_request"], "existing")
+        self.assertEqual(payload2["helix_pr"], helix_pr_num)
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head2)
+        self.assertEqual(len(self.prs[("helix.invalid", "ORG/app")]), 1)
+
+    def test_promote_refuses_source_mismatch(self):
+        self.invoke("status")
+        self.record_gsa_source("helix.invalid/other-org/app")
+        self.push_feature_to_gsa("feat/nac")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/nac")
+
+        code, output = self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+        self.assertEqual(code, 1, output)
+        self.assertIn("SOURCE MISMATCH", output)
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/nac"))
+
+    def test_land_merge_commit_fast_forwards_and_marks_gsa_pr_merged(self):
+        self.invoke("status")
+        feat_oid = self.push_feature_to_gsa("feat/merge-flow")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/merge-flow")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        code, stdout, stderr = self.invoke_streams(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["gsa_pr_resolution"], "merged")
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertEqual(gsa_pr["state"], "MERGED")
+        # Merge-commit flow never rewrites the GSA feature branch tip.
+        self.assertEqual(self.bare_rev(self.gsa, "refs/heads/feat/merge-flow"), feat_oid)
+
+    def test_land_squash_aligns_gsa_branch_so_gsa_pr_becomes_merged(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/squash-flow", "s.txt", "c1\n")
+        self.push_feature_to_gsa("feat/squash-flow", "s.txt", "c1\nc2\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/squash-flow")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        code, stdout, stderr = self.invoke_streams(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--squash", "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["gsa_pr_resolution"], "merged")
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertEqual(gsa_pr["state"], "MERGED")
+        self.assertEqual(
+            self.bare_rev(self.gsa, "refs/heads/feat/squash-flow"),
+            self.bare_rev(self.helix, "refs/heads/feat/squash-flow"),
+        )
+        status_code, status_out = self.invoke("status")
+        self.assertEqual(status_code, 0, status_out)
+
+    def test_land_after_prior_sync_of_squash_merge_closes_gsa_pr_with_comment(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/already-synced")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/already-synced")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        # Simulate clicking Squash Merge in Helix web UI AND cron running pull before land.
+        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
+        self.perform_helix_merge(helix_pr, "squash")
+        self.invoke("pull")
+        self.assertEqual(gsa_pr["state"], "OPEN")
+
+        code, stdout, stderr = self.invoke_streams(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["gsa_pr_resolution"], "closed-with-comment")
+        self.assertEqual(gsa_pr["state"], "CLOSED")
+        self.assertTrue(any("Merged upstream" in c for c in gsa_pr["comments"]))
+
+    def test_land_refuses_when_gsa_pr_has_unpromoted_commits(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/unpromoted", "u.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/unpromoted")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        # Push another commit to GSA PR without re-running promote.
+        self.push_feature_to_gsa("feat/unpromoted", "u.txt", "v1\nv2\n")
+        self.refresh_repo_prs("github.invalid", "GSA/app")
+
+        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
+        self.assertEqual(code, 1, output)
+        self.assertIn("run promote first", output)
+        self.assertEqual(self.prs[("helix.invalid", "ORG/app")][0]["state"], "OPEN")
+        self.assertEqual(gsa_pr["state"], "OPEN")
+
+    def test_land_leaves_gsa_pr_open_when_already_merged_helix_pr_missed_new_commits(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/late-commit", "u.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/late-commit")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
+        self.perform_helix_merge(helix_pr, "squash")
+        # A new commit lands on GSA PR after Helix already squash-merged v1.
+        late_oid = self.push_feature_to_gsa("feat/late-commit", "u.txt", "v1\nv2\n")
+        self.refresh_repo_prs("github.invalid", "GSA/app")
+
+        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
+        self.assertEqual(code, 1, output)
+        self.assertIn("commits not in Helix PR", output)
+        self.assertEqual(gsa_pr["state"], "OPEN")
+        self.assertEqual(
+            self.bare_rev(self.gsa, "refs/heads/feat/late-commit"), late_oid
+        )
+
+    def test_promote_and_land_dry_run_do_not_mutate_remotes_or_prs(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/dry", "d.txt", "dry\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/dry")
+
+        code, output = self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]), "--dry-run")
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/dry"))
+        self.assertEqual(self.prs.get(("helix.invalid", "ORG/app"), []), [])
+
+        # Promote for real, then dry-run land: Helix PR stays OPEN and GSA master stays put.
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+        before_gsa_master = self.gsa_tip()
+        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]), "--dry-run")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.prs[("helix.invalid", "ORG/app")][0]["state"], "OPEN")
+        self.assertEqual(self.gsa_tip(), before_gsa_master)
+
+
 class LockTests(unittest.TestCase):
     def test_second_lock_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -140,9 +140,13 @@ and does not ask for access to another source's mirror.
   Pages site and with GitHub Actions turned off.
 - If a mirror ever stops being private, the scripts stop syncing it and
   report `UNSAFE ... NOT private`. Make it private straight away.
-- The scripts never force-push, merge or delete anything. If a branch has
-  changed on both Helix and GSA, it is reported as `DIVERGED` and skipped. A
-  person needs to decide what to do with it.
+- Syncing (`./install.sh`, `./update.sh`, `sync-helix-gsa.py pull`) never
+  force-pushes, merges or deletes anything. If a branch has changed on both
+  Helix and GSA, it is reported as `DIVERGED` and skipped. A person needs to
+  decide what to do with it. Helix is never force-pushed, and no branch is ever
+  deleted on either remote. `sync-helix-gsa.py land` merges only the requested
+  Helix PR (pinned to its head commit) and aligns a squash/rebase GSA PR branch
+  only with a commit lease after verifying the GSA PR holds no unpromoted work.
 - Any repository with a file over 100 MB is refused. GitHub.com rejects those files.
 
 ## Naming
@@ -173,14 +177,30 @@ Change these with environment variables. You usually won't need to.
 
 ## Working on a repository
 
+`sync-helix-gsa.py` reads `~/.config/helix-mirror/repos.txt` automatically when
+`--repos-file` is omitted, and `--repo` accepts either the Helix name or the
+`falcon-` mirror name.
+
 ```bash
-cd ~/falcon/falcon-supply-chain-user-interface
-git switch -c my-change            # open your PR against origin (GSA) as usual
-# To send a branch back to Helix and open a PR there:
-/path/to/helix-mirror/sync-helix-gsa.py push --repos-file ~/.config/helix-mirror/repos.txt \
-    --repo falcon-supply-chain-user-interface --branch my-change --pr
-# To check how GSA and Helix differ, without changing anything:
-/path/to/helix-mirror/sync-helix-gsa.py status --repos-file ~/.config/helix-mirror/repos.txt -v
+# 1. Promote an open GSA mirror PR straight to Helix (no local branch needed):
+/path/to/helix-mirror/sync-helix-gsa.py promote \
+    --repo supply-chain-user-interface --gsa-pr 1
+
+# 2. Merge on Helix (--merge default, or --squash / --rebase), fast-forward
+#    GSA for that repository, and mark the GSA mirror PR merged:
+/path/to/helix-mirror/sync-helix-gsa.py land \
+    --repo supply-chain-user-interface --gsa-pr 1
+
+# Fast-forward one repository from Helix without checking every other mirror:
+/path/to/helix-mirror/sync-helix-gsa.py pull \
+    --repo supply-chain-user-interface
+
+# Push a local branch from ~/falcon/<repo> directly to Helix:
+/path/to/helix-mirror/sync-helix-gsa.py push \
+    --repo supply-chain-user-interface --branch my-change --pr
+
+# Check how GSA and Helix differ, without changing anything:
+/path/to/helix-mirror/sync-helix-gsa.py status -v
 ```
 
 ## Troubleshooting
@@ -242,7 +262,7 @@ Done. Repos file: ~/.config/helix-mirror/repos.txt   Clones: ~/falcon
 | `common.sh` | Shared steps behind both commands |
 | `helix_repos.py` | Finds Helix repositories, picks names, checks that destinations are safe, and handles access requests and grants |
 | `mirror-helix-to-github.sh` | Makes the first private mirror of each repository |
-| `sync-helix-gsa.py` | Keeps clones and mirrors in sync, and can push branches or open PRs back to Helix |
+| `sync-helix-gsa.py` | Keeps clones and mirrors in sync, promotes GSA mirror PRs to Helix, and lands Helix PRs back to GSA |
 | `verify-mirror.sh` | Read-only check that a mirror's refs exactly match Helix |
 
 Tests (offline, no network): `python3 -m unittest discover -p 'test_*.py'`.

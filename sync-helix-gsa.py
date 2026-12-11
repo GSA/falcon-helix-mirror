@@ -13,22 +13,27 @@ Commands
     status   fetch both remotes and report per-branch divergence (read-only)
     pull     fast-forward GSA branches from Helix; never force, never merge
     push     push a local branch to Helix and optionally open a PR there
+    promote  send an open GSA mirror PR straight to Helix (no local branch)
+    land     merge a Helix PR, fast-forward GSA, and reconcile the GSA PR
 
 Safety rules this tool will not break:
   * The working tree and the checked-out branch are never touched. Syncing
     moves remote refs with refspecs, so a dirty tree and a feature branch
     survive every run.
-  * Nothing is ever force-pushed and no merge is ever created. A branch that
-    moved on both sides is reported and skipped, and the run exits non-zero.
+  * Syncing (`pull`) never force-pushes or merges; a branch that moved on
+    both sides is reported and skipped, and the run exits non-zero. Helix is
+    never force-pushed. `land` merges only the requested Helix PR (pinned to
+    its head SHA) and aligns a squash/rebase GSA PR branch only with a lease
+    after verifying GSA holds no unpromoted commits.
   * No branch is ever deleted on either remote.
 
 Usage
-    scripts/sync-helix-gsa.py status --repos-file scripts/mirror-repos.txt \\
-        --source-org FSS19-Cloud --into ~/falcon
-    scripts/sync-helix-gsa.py pull --repos-file scripts/mirror-repos.txt \\
-        --source-org FSS19-Cloud --into ~/falcon
+    scripts/sync-helix-gsa.py status
+    scripts/sync-helix-gsa.py pull --repo supply-chain-user-interface
+    scripts/sync-helix-gsa.py promote --repo supply-chain-user-interface --gsa-pr 1
+    scripts/sync-helix-gsa.py land --repo supply-chain-user-interface --gsa-pr 1
     scripts/sync-helix-gsa.py push --repo supply-chain-user-interface \\
-        --branch feat/my-change --pr --into ~/falcon
+        --branch feat/my-change --pr
 
 Exit status: 0 clean, 1 something needs a human, 2 usage or environment error.
 """
@@ -38,8 +43,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import time
 
 
 # Branch comparison outcomes.
@@ -69,6 +76,17 @@ HELIX_TAG_NS = "refs/helix-tags"
 # mirror-helix-to-github.sh records which Helix repository a mirror was made
 # from in this namespace (one ref per source: <host>/<owner>/<repo>, lowercase).
 SOURCE_REF_PREFIX = "refs/helix-mirror/source/"
+
+DEFAULT_REPOS_FILE = "~/.config/helix-mirror/repos.txt"
+PR_SYNC_POLL_DELAYS = (0.0, 0.5, 1.0, 2.0, 3.0)
+
+GSA_PR_FIELDS = (
+    "number,state,title,body,headRefName,headRefOid,baseRefName,isCrossRepository,url"
+)
+HELIX_PR_FIELDS = (
+    "number,state,title,headRefName,headRefOid,baseRefName,"
+    "isCrossRepository,mergeCommit,mergedAt,url"
+)
 
 
 def log(message):
@@ -109,6 +127,43 @@ def git(args, cwd=None, check=True, quiet_env=True, timeout=None):
 
 class GitError(RuntimeError):
     pass
+
+
+def gh(args, host, cwd=None, timeout=PREFLIGHT_TIMEOUT):
+    """Run gh pinned to one host and return (returncode, combined output)."""
+    env = dict(os.environ, GH_HOST=host)
+    env.setdefault("GH_PROMPT_DISABLED", "1")
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    try:
+        completed = subprocess.run(
+            ["gh", *args],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return 127, "gh is not installed"
+    except subprocess.TimeoutExpired:
+        return 124, f"gh {' '.join(args)} timed out after {timeout}s"
+    return completed.returncode, completed.stdout.strip()
+
+
+def gh_json(args, host, cwd=None):
+    code, out = gh(args, host=host, cwd=cwd)
+    if code != 0:
+        return None, f"gh {' '.join(args[:3])} on {host} failed: {out}"
+    try:
+        return json.loads(out), None
+    except json.JSONDecodeError as error:
+        return None, f"unexpected JSON from gh on {host}: {error}"
+
+
+def parse_pr_number(url):
+    match = re.search(r"/pull/(\d+)(?:$|[/?#])", url or "")
+    return int(match.group(1)) if match else None
 
 
 def parse_spec(spec, source_org, dest_prefix):
@@ -476,6 +531,47 @@ class Repo:
         log(f"    pushed {len(new)} new tag(s)")
         return new, None
 
+    def rev_parse(self, rev):
+        code, out = git(
+            ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            cwd=self.path,
+            check=False,
+        )
+        return out if code == 0 else None
+
+    def is_ancestor(self, ancestor, descendant):
+        code, _ = git(
+            ["merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=self.path,
+            check=False,
+        )
+        return code == 0
+
+    def push_commit(
+        self, commit_oid, branch, remote, dry_run=False, force_with_lease_oid=None
+    ):
+        """Push a commit OID to refs/heads/<branch> on remote."""
+        if not self.rev_parse(commit_oid):
+            return f"commit {commit_oid!r} is not present locally in {self.path}"
+        lease = []
+        if force_with_lease_oid:
+            if remote == "helix":
+                return "internal error: refusing to force-push helix"
+            lease = [f"--force-with-lease=refs/heads/{branch}:{force_with_lease_oid}"]
+        if dry_run:
+            log(f"    would push {commit_oid[:12]} -> {remote}:{branch}")
+            return None
+        code, out = git(
+            ["push", *lease, remote, f"{commit_oid}:refs/heads/{branch}"],
+            cwd=self.path,
+            check=False,
+        )
+        if code != 0:
+            tail = "\n".join(out.splitlines()[-6:])
+            return f"push of {branch} to {remote} failed: {tail}"
+        log(f"    pushed {commit_oid[:12]} -> {remote}:{branch}")
+        return None
+
     def push_branch(self, branch, remote, dry_run=False):
         """Push one local branch to a remote without force."""
         code, _ = git(
@@ -511,10 +607,18 @@ class Config:
         self.into = Path(args.into).expanduser()
 
 
+def default_repos_file():
+    return Path(os.environ.get("HELIX_MIRROR_REPOS", DEFAULT_REPOS_FILE)).expanduser()
+
+
 def build_repos(args, config):
     specs = list(args.repo_specs)
     if args.repos_file:
         specs.extend(read_repos_file(args.repos_file))
+    elif not specs:
+        candidate = default_repos_file()
+        if candidate.is_file():
+            specs.extend(read_repos_file(candidate))
     if not specs:
         die("no repositories given: pass specs or --repos-file")
     repos = []
@@ -522,7 +626,13 @@ def build_repos(args, config):
         src_org, src_repo, dest_name = parse_spec(
             spec, config.source_org, config.dest_prefix
         )
-        if args.only and dest_name not in args.only and src_repo not in args.only:
+        aliases = {
+            dest_name,
+            src_repo,
+            f"{src_org}/{src_repo}",
+            f"{config.dest_org}/{dest_name}",
+        }
+        if args.only and not aliases.intersection(args.only):
             continue
         repos.append(
             Repo(config.into / dest_name, src_org, src_repo, dest_name, config)
@@ -593,14 +703,15 @@ def report(repo, rows, tag_rows, verbose):
             log(f"      {row['tag']}: {row['state']}")
 
 
-def open_pull_request(repo, branch, base, title, body, dry_run):
+def create_pull_request(repo, branch, base, title, body, dry_run, draft=False):
     """Open a PR on the Helix host with gh, pinned to that host."""
     if not base:
         base, error = remote_default_branch(repo, "helix")
         if error:
-            return f"cannot determine Helix default branch; pass --base explicitly ({error})"
-    command = [
-        "gh",
+            return None, (
+                f"cannot determine Helix default branch; pass --base explicitly ({error})"
+            )
+    args = [
         "pr",
         "create",
         "--repo",
@@ -614,23 +725,71 @@ def open_pull_request(repo, branch, base, title, body, dry_run):
         "--body",
         body or "",
     ]
+    if draft:
+        args.append("--draft")
     if dry_run:
         log(f"    would open PR on {repo.config.source_host}: {branch} -> {base}")
-        return None
-    env = dict(os.environ, GH_HOST=repo.config.source_host)
-    completed = subprocess.run(
-        command,
-        cwd=str(repo.path),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    out = completed.stdout.strip()
-    if completed.returncode != 0:
-        return f"gh pr create failed: {out}"
+        return None, None
+    code, out = gh(args, host=repo.config.source_host, cwd=repo.path)
+    if code != 0:
+        return None, f"gh pr create failed: {out}"
     log(f"    {out}")
-    return None
+    url = out.splitlines()[-1].strip() if out else ""
+    return url, None
+
+
+def open_pull_request(repo, branch, base, title, body, dry_run):
+    """Open a PR on the Helix host with gh, pinned to that host."""
+    _, error = create_pull_request(repo, branch, base, title, body, dry_run)
+    return error
+
+
+def view_pr(host, repo_slug, number, fields, cwd):
+    return gh_json(
+        ["pr", "view", str(number), "--repo", repo_slug, "--json", fields],
+        host=host,
+        cwd=cwd,
+    )
+
+
+def list_same_repo_prs(host, repo_slug, branch, state, fields, cwd):
+    items, error = gh_json(
+        [
+            "pr",
+            "list",
+            "--repo",
+            repo_slug,
+            "--head",
+            branch,
+            "--state",
+            state,
+            "--json",
+            fields,
+        ],
+        host=host,
+        cwd=cwd,
+    )
+    if error:
+        return None, error
+    return [
+        item
+        for item in items
+        if item.get("headRefName") == branch and not item.get("isCrossRepository")
+    ], None
+
+
+def poll_pr(host, repo_slug, number, fields, cwd, predicate):
+    latest = None
+    for delay in PR_SYNC_POLL_DELAYS:
+        if delay > 0:
+            time.sleep(delay)
+        pr, error = view_pr(host, repo_slug, number, fields, cwd)
+        if error:
+            return latest, error
+        latest = pr
+        if predicate(pr):
+            return pr, None
+    return latest, None
 
 
 def remote_default_branch(repo, remote):
@@ -863,7 +1022,7 @@ def run_push(args, config, repos):
         return finish(1)
     record["pushed" if not args.dry_run else "would_push"] = [args.branch]
     if args.pr:
-        error = open_pull_request(
+        url, error = create_pull_request(
             repo, args.branch, args.base, args.title, args.body, args.dry_run
         )
         if error:
@@ -871,6 +1030,517 @@ def run_push(args, config, repos):
             record["problems"].append(error)
             return finish(1)
         record["pull_request"] = "would-create" if args.dry_run else "created"
+        if url:
+            record["helix_pr_url"] = url
+    return finish(0)
+
+
+def run_promote(args, config, repos):
+    if len(repos) != 1:
+        die("promote works on one repository: use --repo NAME")
+    if args.gsa_pr <= 0:
+        die("--gsa-pr must be a positive integer")
+    repo = repos[0]
+    gsa_slug = f"{config.dest_org}/{repo.dest_name}"
+    helix_slug = f"{repo.src_org}/{repo.src_repo}"
+    record = {"repo": repo.dest_name, "gsa_pr": args.gsa_pr, "problems": []}
+
+    def fail(message):
+        log(f"    {message}")
+        record["problems"].append(message)
+        if args.json:
+            print(json.dumps([record], indent=2))
+        return 1
+
+    def finish(code):
+        if args.json:
+            print(json.dumps([record], indent=2))
+        return code
+
+    log(f"=== {repo.src_org}/{repo.src_repo} <- {gsa_slug}#{args.gsa_pr}")
+    problems = repo.ensure(dry_run=args.dry_run)
+    if problems:
+        for problem in problems:
+            log(f"    SKIP: {problem}")
+        record["problems"].extend(problems)
+        return finish(1)
+
+    if not args.no_fetch:
+        for remote in ("helix", "origin"):
+            error = repo.fetch(remote)
+            if error:
+                return fail(error)
+
+    mismatch = repo.verify_source()
+    if mismatch:
+        for problem in mismatch:
+            log(f"    SKIP: {problem}")
+        record["problems"].extend(mismatch)
+        return finish(1)
+
+    gsa_pr, error = view_pr(
+        config.dest_host, gsa_slug, args.gsa_pr, GSA_PR_FIELDS, repo.path
+    )
+    if error:
+        return fail(error)
+    if gsa_pr.get("state") != "OPEN":
+        return fail(
+            f"GSA PR #{args.gsa_pr} is {gsa_pr.get('state')}, expected OPEN"
+        )
+    if gsa_pr.get("isCrossRepository"):
+        return fail(
+            f"GSA PR #{args.gsa_pr} comes from a fork; only branches on {gsa_slug} can be promoted"
+        )
+
+    branch = gsa_pr["headRefName"]
+    head_oid = gsa_pr["headRefOid"]
+    record["branch"] = branch
+    record["head_oid"] = head_oid
+
+    origin_oid = repo.rev_parse(f"refs/remotes/origin/{branch}")
+    if origin_oid != head_oid:
+        return fail(
+            f"origin/{branch} ({origin_oid or 'missing'}) does not match "
+            f"GSA PR #{args.gsa_pr} head ({head_oid}); drop --no-fetch or re-push the branch"
+        )
+
+    if args.base:
+        base = args.base
+    elif gsa_pr.get("baseRefName") and repo.rev_parse(
+        f"refs/remotes/helix/{gsa_pr['baseRefName']}"
+    ):
+        base = gsa_pr["baseRefName"]
+    else:
+        base, error = remote_default_branch(repo, "helix")
+        if error:
+            return fail(
+                f"cannot determine Helix default branch; pass --base explicitly ({error})"
+            )
+
+    error = repo.push_commit(head_oid, branch, "helix", dry_run=args.dry_run)
+    if error:
+        return fail(error)
+    record["pushed" if not args.dry_run else "would_push"] = [branch]
+
+    existing_open, error = list_same_repo_prs(
+        config.source_host, helix_slug, branch, "open", HELIX_PR_FIELDS, repo.path
+    )
+    if error:
+        return fail(error)
+    if existing_open:
+        current = existing_open[0]
+        log(f"    Helix PR #{current['number']} already open: {current['url']}")
+        record["pull_request"] = "existing"
+        record["helix_pr"] = current["number"]
+        record["helix_pr_url"] = current["url"]
+        return finish(0)
+
+    title = args.title if args.title is not None else (gsa_pr.get("title") or branch)
+    body = args.body if args.body is not None else (gsa_pr.get("body") or "")
+    url, error = create_pull_request(
+        repo, branch, base, title, body, args.dry_run, draft=args.draft
+    )
+    if error:
+        return fail(error)
+    record["pull_request"] = "would-create" if args.dry_run else "created"
+    if url:
+        record["helix_pr_url"] = url
+        pr_number = parse_pr_number(url)
+        if pr_number is not None:
+            record["helix_pr"] = pr_number
+    return finish(0)
+
+
+def run_land(args, config, repos):
+    if len(repos) != 1:
+        die("land works on one repository: use --repo NAME")
+    if args.gsa_pr <= 0 and args.helix_pr <= 0:
+        die("land requires --gsa-pr and/or --helix-pr")
+    if args.no_fetch:
+        die("land cannot use --no-fetch: it must fetch the merged Helix commit")
+    repo = repos[0]
+    gsa_slug = f"{config.dest_org}/{repo.dest_name}"
+    helix_slug = f"{repo.src_org}/{repo.src_repo}"
+    record = {"repo": repo.dest_name, "problems": []}
+
+    def fail(message):
+        log(f"    {message}")
+        record["problems"].append(message)
+        if args.json:
+            print(json.dumps([record], indent=2))
+        return 1
+
+    def finish(code):
+        if args.json:
+            print(json.dumps([record], indent=2))
+        return code
+
+    log(f"=== {helix_slug} -> {gsa_slug}")
+    problems = repo.ensure(dry_run=args.dry_run)
+    if problems:
+        for problem in problems:
+            log(f"    SKIP: {problem}")
+        record["problems"].extend(problems)
+        return finish(1)
+
+    for remote in ("helix", "origin"):
+        error = repo.fetch(remote)
+        if error:
+            return fail(error)
+
+    mismatch = repo.verify_source()
+    if mismatch:
+        for problem in mismatch:
+            log(f"    SKIP: {problem}")
+        record["problems"].extend(mismatch)
+        return finish(1)
+
+    gsa_pr = None
+    helix_pr = None
+    if args.gsa_pr > 0:
+        gsa_pr, error = view_pr(
+            config.dest_host, gsa_slug, args.gsa_pr, GSA_PR_FIELDS, repo.path
+        )
+        if error:
+            return fail(error)
+    if args.helix_pr > 0:
+        helix_pr, error = view_pr(
+            config.source_host, helix_slug, args.helix_pr, HELIX_PR_FIELDS, repo.path
+        )
+        if error:
+            return fail(error)
+
+    if helix_pr is None:
+        branch = gsa_pr["headRefName"]
+        matches, error = list_same_repo_prs(
+            config.source_host, helix_slug, branch, "all", HELIX_PR_FIELDS, repo.path
+        )
+        if error:
+            return fail(error)
+        open_prs = [p for p in matches if p.get("state") == "OPEN"]
+        merged_prs = sorted(
+            [p for p in matches if p.get("state") == "MERGED"],
+            key=lambda p: (p.get("mergedAt") or "", p.get("number") or 0),
+            reverse=True,
+        )
+        if len(open_prs) > 1:
+            return fail(
+                f"multiple open Helix PRs for branch {branch!r}; pass --helix-pr explicitly"
+            )
+        if len(open_prs) == 1:
+            helix_pr = open_prs[0]
+        elif merged_prs:
+            helix_pr = merged_prs[0]
+        else:
+            return fail(
+                f"no open or merged Helix PR found for branch {branch!r}; "
+                "run promote first or pass --helix-pr"
+            )
+
+    if gsa_pr is None:
+        branch = helix_pr["headRefName"]
+        open_gsa, error = list_same_repo_prs(
+            config.dest_host, gsa_slug, branch, "open", GSA_PR_FIELDS, repo.path
+        )
+        if error:
+            return fail(error)
+        if len(open_gsa) > 1:
+            return fail(
+                f"multiple open GSA PRs for branch {branch!r}; pass --gsa-pr explicitly"
+            )
+        if len(open_gsa) == 1:
+            gsa_pr = open_gsa[0]
+
+    if gsa_pr and gsa_pr["headRefName"] != helix_pr["headRefName"]:
+        return fail(
+            f"GSA PR #{gsa_pr['number']} branch ({gsa_pr['headRefName']}) "
+            f"does not match Helix PR #{helix_pr['number']} branch ({helix_pr['headRefName']})"
+        )
+
+    record["helix_pr"] = helix_pr["number"]
+    if gsa_pr:
+        record["gsa_pr"] = gsa_pr["number"]
+
+    helix_state = helix_pr.get("state")
+    if helix_state == "CLOSED":
+        return fail(f"Helix PR #{helix_pr['number']} is CLOSED without merging")
+
+    if helix_state == "OPEN":
+        if (
+            gsa_pr
+            and gsa_pr.get("state") == "OPEN"
+            and gsa_pr["headRefOid"] != helix_pr["headRefOid"]
+        ):
+            return fail(
+                f"GSA PR #{gsa_pr['number']} head ({gsa_pr['headRefOid'][:12]}) "
+                f"differs from Helix PR #{helix_pr['number']} head "
+                f"({helix_pr['headRefOid'][:12]}); run promote first"
+            )
+        if args.dry_run:
+            log(f"    would merge Helix PR #{helix_pr['number']} (--{args.strategy})")
+            log("    would fast-forward GSA from Helix")
+            if gsa_pr and gsa_pr.get("state") == "OPEN":
+                log(f"    would reconcile GSA PR #{gsa_pr['number']}")
+            record["would_merge_helix_pr"] = helix_pr["number"]
+            return finish(0)
+
+        code, out = gh(
+            [
+                "pr",
+                "merge",
+                str(helix_pr["number"]),
+                "--repo",
+                helix_slug,
+                f"--{args.strategy}",
+                "--match-head-commit",
+                helix_pr["headRefOid"],
+            ],
+            host=config.source_host,
+            cwd=repo.path,
+        )
+        if code != 0:
+            return fail(f"gh pr merge on Helix PR #{helix_pr['number']} failed: {out}")
+        helix_pr, error = poll_pr(
+            config.source_host,
+            helix_slug,
+            helix_pr["number"],
+            HELIX_PR_FIELDS,
+            repo.path,
+            lambda p: p.get("state") == "MERGED",
+        )
+        if error:
+            return fail(error)
+        if helix_pr.get("state") != "MERGED":
+            return fail(
+                f"Helix PR #{helix_pr['number']} is {helix_pr.get('state')} after "
+                "gh pr merge; wait for required checks or queue and re-run land"
+            )
+        log(f"    merged Helix PR #{helix_pr['number']} (--{args.strategy})")
+        record["merged_helix_pr"] = helix_pr["number"]
+        for remote in ("helix", "origin"):
+            error = repo.fetch(remote)
+            if error:
+                return fail(error)
+    else:
+        log(f"    Helix PR #{helix_pr['number']} is already MERGED")
+        if args.dry_run:
+            log("    would fast-forward GSA from Helix")
+            if gsa_pr and gsa_pr.get("state") == "OPEN":
+                log(f"    would reconcile GSA PR #{gsa_pr['number']}")
+            return finish(0)
+
+    def sync_gsa_from_helix():
+        rows = repo.compare()
+        tag_rows = repo.compare_tags()
+        pushed, push_err = repo.forward_to_gsa(rows)
+        if push_err:
+            return rows, tag_rows, push_err
+        record["pushed"] = pushed
+        tags_pushed, tag_err = repo.forward_tags_to_gsa(tag_rows)
+        if tag_err:
+            return rows, tag_rows, tag_err
+        record["tags_pushed"] = tags_pushed
+        fetch_err = repo.fetch("origin")
+        if fetch_err:
+            return rows, tag_rows, fetch_err
+        return repo.compare(), repo.compare_tags(), None
+
+    helix_base = helix_pr["baseRefName"]
+    helix_base_oid = repo.rev_parse(f"refs/remotes/helix/{helix_base}")
+    if not helix_base_oid:
+        return fail(f"Helix base branch {helix_base!r} not found after fetch")
+    merge_oid = ((helix_pr.get("mergeCommit") or {}).get("oid") or "").strip()
+    target_oid = (
+        merge_oid
+        if merge_oid
+        and repo.rev_parse(merge_oid)
+        and repo.is_ancestor(merge_oid, helix_base_oid)
+        else helix_base_oid
+    )
+
+    if gsa_pr is None:
+        rows, tag_rows, error = sync_gsa_from_helix()
+        if error:
+            return fail(error)
+    elif gsa_pr.get("state") in ("MERGED", "CLOSED"):
+        record["gsa_pr_resolution"] = f"already-{gsa_pr['state'].lower()}"
+        rows, tag_rows, error = sync_gsa_from_helix()
+        if error:
+            return fail(error)
+    else:
+        gsa_num = gsa_pr["number"]
+        gsa_head = gsa_pr["headRefOid"]
+        gsa_branch = gsa_pr["headRefName"]
+        gsa_base = gsa_pr["baseRefName"]
+        helix_head = helix_pr["headRefOid"]
+
+        gsa_included = (
+            repo.is_ancestor(gsa_head, helix_base_oid)
+            or gsa_head == helix_head
+            or (
+                bool(repo.rev_parse(helix_head))
+                and repo.is_ancestor(gsa_head, helix_head)
+            )
+        )
+        if not gsa_included:
+            _, _, sync_err = sync_gsa_from_helix()
+            if sync_err:
+                return fail(sync_err)
+            return fail(
+                f"GSA PR #{gsa_num} head ({gsa_head[:12]}) has commits not in "
+                f"Helix PR #{helix_pr['number']} ({helix_head[:12]}); left GSA PR open"
+            )
+
+        if (
+            not gsa_pr.get("isCrossRepository")
+            and gsa_base == helix_base
+            and repo.is_ancestor(gsa_head, helix_base_oid)
+        ):
+            rows, tag_rows, error = sync_gsa_from_helix()
+            if error:
+                return fail(error)
+            origin_after = repo.rev_parse(f"refs/remotes/origin/{gsa_base}")
+            if origin_after and repo.is_ancestor(gsa_head, origin_after):
+                updated_pr, error = poll_pr(
+                    config.dest_host,
+                    gsa_slug,
+                    gsa_num,
+                    GSA_PR_FIELDS,
+                    repo.path,
+                    lambda p: p.get("state") == "MERGED",
+                )
+                if error:
+                    return fail(error)
+                if updated_pr.get("state") == "MERGED":
+                    log(f"    GSA PR #{gsa_num} marked MERGED")
+                    record["gsa_pr_resolution"] = "merged"
+                else:
+                    log(
+                        f"    origin/{gsa_base} contains GSA PR #{gsa_num}; "
+                        "waiting on GitHub to mark it MERGED"
+                    )
+                    record["gsa_pr_resolution"] = "merge-pending"
+        else:
+            rows_before = {r["branch"]: r for r in repo.compare()}
+            origin_base_oid = repo.rev_parse(f"refs/remotes/origin/{gsa_base}")
+            can_align_before_sync = (
+                not gsa_pr.get("isCrossRepository")
+                and gsa_base == helix_base
+                and rows_before.get(gsa_base, {}).get("state") == GSA_BEHIND
+                and bool(origin_base_oid)
+                and origin_base_oid != target_oid
+                and repo.is_ancestor(origin_base_oid, target_oid)
+            )
+            aligned = False
+            if can_align_before_sync:
+                align_err = repo.push_commit(
+                    target_oid,
+                    gsa_branch,
+                    "origin",
+                    force_with_lease_oid=gsa_head,
+                )
+                if align_err:
+                    return fail(align_err)
+                aligned_pr, error = poll_pr(
+                    config.dest_host,
+                    gsa_slug,
+                    gsa_num,
+                    GSA_PR_FIELDS,
+                    repo.path,
+                    lambda p: p.get("headRefOid") == target_oid
+                    or p.get("state") == "MERGED",
+                )
+                if error:
+                    return fail(error)
+                aligned = (
+                    aligned_pr.get("headRefOid") == target_oid
+                    or aligned_pr.get("state") == "MERGED"
+                )
+
+            rows, tag_rows, error = sync_gsa_from_helix()
+            if error:
+                return fail(error)
+            origin_after = repo.rev_parse(f"refs/remotes/origin/{gsa_base}")
+            if aligned and origin_after and repo.is_ancestor(target_oid, origin_after):
+                updated_pr, error = poll_pr(
+                    config.dest_host,
+                    gsa_slug,
+                    gsa_num,
+                    GSA_PR_FIELDS,
+                    repo.path,
+                    lambda p: p.get("state") == "MERGED",
+                )
+                if error:
+                    return fail(error)
+                if updated_pr.get("state") == "MERGED":
+                    log(f"    GSA PR #{gsa_num} marked MERGED")
+                    record["gsa_pr_resolution"] = "merged"
+                    restore_oid = (
+                        repo.rev_parse(f"refs/remotes/helix/{gsa_branch}") or gsa_head
+                    )
+                    if restore_oid != target_oid:
+                        restore_err = repo.push_commit(
+                            restore_oid,
+                            gsa_branch,
+                            "origin",
+                            force_with_lease_oid=target_oid,
+                        )
+                        if restore_err:
+                            log(
+                                f"    warning: could not restore origin/{gsa_branch}: "
+                                f"{restore_err}"
+                            )
+                        else:
+                            fetch_err = repo.fetch("origin")
+                            if not fetch_err:
+                                rows = repo.compare()
+                                record["branches"] = rows
+                else:
+                    log(
+                        f"    origin/{gsa_base} contains aligned GSA PR #{gsa_num}; "
+                        "waiting on GitHub to mark it MERGED"
+                    )
+                    record["gsa_pr_resolution"] = "merge-pending"
+            elif rows_before.get(gsa_base, {}).get("state") != DIVERGED:
+                latest_gsa, error = view_pr(
+                    config.dest_host, gsa_slug, gsa_num, GSA_PR_FIELDS, repo.path
+                )
+                if error:
+                    return fail(error)
+                if latest_gsa.get("state") == "MERGED":
+                    log(f"    GSA PR #{gsa_num} marked MERGED")
+                    record["gsa_pr_resolution"] = "merged"
+                elif latest_gsa.get("state") == "CLOSED":
+                    record["gsa_pr_resolution"] = "already-closed"
+                else:
+                    comment = (
+                        f"Merged upstream in Helix PR #{helix_pr['number']} "
+                        f"({helix_pr.get('url') or helix_slug}, commit {target_oid[:12]})."
+                    )
+                    code, out = gh(
+                        [
+                            "pr",
+                            "close",
+                            str(gsa_num),
+                            "--repo",
+                            gsa_slug,
+                            "--comment",
+                            comment,
+                        ],
+                        host=config.dest_host,
+                        cwd=repo.path,
+                    )
+                    if code != 0:
+                        return fail(f"gh pr close on GSA PR #{gsa_num} failed: {out}")
+                    log(f"    closed GSA PR #{gsa_num} (upstream commit {target_oid[:12]})")
+                    record["gsa_pr_resolution"] = "closed-with-comment"
+
+    needs = [r for r in rows if r["state"] in NEEDS_HUMAN]
+    needs += [r for r in tag_rows if r["state"] in NEEDS_HUMAN]
+    if needs:
+        record["needs_attention"] = len(needs)
+        log(f"    {len(needs)} ref(s) diverged and were left untouched")
+        return finish(1)
     return finish(0)
 
 
@@ -884,7 +1554,11 @@ def add_common_arguments(parser):
         default=[],
         help="limit to this repository (repeatable)",
     )
-    parser.add_argument("--into", default=os.environ.get("FALCON_CLONES", "~/falcon"))
+    parser.add_argument(
+        "--into",
+        default=os.environ.get("HELIX_MIRROR_INTO")
+        or os.environ.get("FALCON_CLONES", "~/falcon"),
+    )
     parser.add_argument(
         "--source-host", default=os.environ.get("HELIX_HOST", "github.helix.gsa.gov")
     )
@@ -924,6 +1598,61 @@ def main(argv=None):
     push.add_argument("--title", default="")
     push.add_argument("--body", default="")
 
+    promote = sub.add_parser(
+        "promote", help="send an open GSA mirror PR to Helix without a local branch"
+    )
+    add_common_arguments(promote)
+    promote.add_argument(
+        "--gsa-pr",
+        "--pr",
+        dest="gsa_pr",
+        type=int,
+        required=True,
+        help="PR number on the GSA mirror",
+    )
+    promote.add_argument("--base", default="", help="Helix base branch override")
+    promote.add_argument("--title", default=None, help="Helix PR title override")
+    promote.add_argument("--body", default=None, help="Helix PR body override")
+    promote.add_argument("--draft", action="store_true", help="open Helix PR as draft")
+
+    land = sub.add_parser(
+        "land",
+        help="merge a Helix PR, fast-forward GSA, and reconcile the GSA mirror PR",
+    )
+    add_common_arguments(land)
+    land.add_argument(
+        "--gsa-pr", type=int, default=0, help="PR number on the GSA mirror"
+    )
+    land.add_argument(
+        "--helix-pr",
+        type=int,
+        default=0,
+        help="PR number on Helix (auto-detected from --gsa-pr when omitted)",
+    )
+    strategy = land.add_mutually_exclusive_group()
+    strategy.add_argument(
+        "--merge",
+        dest="strategy",
+        action="store_const",
+        const="merge",
+        help="merge with a merge commit on Helix (default)",
+    )
+    strategy.add_argument(
+        "--squash",
+        dest="strategy",
+        action="store_const",
+        const="squash",
+        help="squash and merge on Helix",
+    )
+    strategy.add_argument(
+        "--rebase",
+        dest="strategy",
+        action="store_const",
+        const="rebase",
+        help="rebase and merge on Helix",
+    )
+    land.set_defaults(strategy="merge")
+
     args = parser.parse_args(argv)
     JSON_MODE = args.json
     config = Config(args)
@@ -943,6 +1672,10 @@ def main(argv=None):
             return run_sync(args, config, repos, do_push=False)
         if args.command == "pull":
             return run_sync(args, config, repos, do_push=True)
+        if args.command == "promote":
+            return run_promote(args, config, repos)
+        if args.command == "land":
+            return run_land(args, config, repos)
         return run_push(args, config, repos)
     finally:
         handle.close()
