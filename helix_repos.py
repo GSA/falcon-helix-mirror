@@ -1,36 +1,29 @@
 #!/usr/bin/env python3
-"""Discover Helix repositories and plan their private GSA mirrors.
+"""Discover Helix repositories, sync existing GSA mirrors, and configure mirror teams/guards.
 
 Commands
-    discover  list every repository your Helix account can see and append the
-              new ones to the repos file with a stable destination name
-    plan      check each destination on github.com is private; split specs into "needs a first mirror"
-              and "mirrored"; exits 1 if any destination is unsafe. Destinations listed in the
-              no-access file are reported as waiting for access instead of being mirrored again,
-              and are dropped from that file once they become visible.
-    request-access
-              record destinations whose name is taken by a repository you cannot see (from
-              --conflicts, written by mirror-helix-to-github.sh) and ask for access: open or
-              update an issue in $HELIX_MIRROR_ACCESS_REPO when that repository is private,
-              and always print what to send a teammate
-    grant     (repository admins) give one github.com user read access (or --permission)
-              to the --repo mirrors you name, or to --all the mirrors in your repos file
-              that you administer. The user must be a member of the destination org
-              unless --allow-outside-collaborator is given; existing access is never
-              lowered.
-    protect   (repository admins) guard every branch of the --repo mirrors you name,
-              or --all the mirrors in your repos file that you administer, against
-              PR merges on github.com with a repository ruleset. Anyone who can push
-              (write, maintain, admin) bypasses it, so every teammate's Helix sync and
-              branch pushes still work; a PR merge needs a deliberate bypass
-              (`gh pr merge --admin` or the web "bypass rules" box). Idempotent.
+    discover       list Helix organizations and repositories your account can see, ask
+                   which org(s) and repo(s) to sync (when interactive), and write the
+                   repos file with stable destination names
+    plan           check each selected destination on github.com is private; in default
+                   sync mode, missing/hidden mirrors are reported as needing team access
+                   instead of being created. Pass --create when planning new mirrors.
+    check-admin    verify the github.com user is an active member of the admins team
+                   (default falcon-admins) or an owner of the destination org
+    attach-teams   (admins) attach the admins team (admin) and devs team (push) to the
+                   --repo mirrors you name, or --all mirrors in your repos file that
+                   you administer
+    request-access record destinations you cannot see and print/file instructions to
+                   request team access (or mirror creation for brand-new Helix repos)
+    protect        (admins) guard every branch of --repo or --all administered mirrors
+                   against PR merges on github.com with a repository ruleset
 
 Repos file format (one per line, written by `discover`):
-    source-org/repo=falcon-repo     mirrored
-    # source-org/repo=falcon-repo   excluded: never mirrored or synced
+    source-org/repo=falcon-repo     synced
+    # source-org/repo=falcon-repo   excluded: never synced unless uncommented
 
 Destination names are "<prefix><repo>". When the same repository name exists
-under more than one Helix owner, every new one gets "<prefix><owner>-<repo>".
+under more than one selected Helix owner, every new one gets "<prefix><owner>-<repo>".
 Names already in the file never change.
 
 Every mirror records the Helix repository it was made from in the ref
@@ -50,23 +43,24 @@ from pathlib import Path
 from typing import NamedTuple
 
 NAME = r"[A-Za-z0-9._-]+"
-LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
-PERMISSIONS = ("pull", "triage", "push", "maintain", "admin")
-# GitHub reports a collaborator's exact level as role_name (read < triage < write < maintain < admin).
-ROLE_RANK = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "admin": 4}
-PERMISSION_RANK = {"pull": 0, "triage": 1, "push": 2, "maintain": 3, "admin": 4}
 SOURCE_REF_PREFIX = "refs/helix-mirror/source/"
+DEFAULT_SOURCE_HOST = "github.helix.gsa.gov"
+DEFAULT_DEST_HOST = "github.com"
+DEFAULT_DEST_ORG = "GSA"
+DEFAULT_PREFIX = "falcon-"
+DEFAULT_DEVS_TEAM = "falcon-devs"
+DEFAULT_ADMINS_TEAM = "falcon-admins"
 DEFAULT_ACCESS_REPO = "GSA/falcon-helix-mirror"
 MERGE_GUARD_RULESET = "helix-mirror-merge-guard"
 LEGACY_RULESET_NAMES = ("helix-mirror-read-only",)
 # GitHub's built-in repository role ids for ruleset bypass actors: maintain, write, admin.
 PUSH_ROLE_IDS = (2, 4, 5)
 
-SPEC_RE = re.compile(rf"^\s*(#\s*)?({NAME})/({NAME})={NAME}\s*$")
+SPEC_RE = re.compile(rf"^\s*(#\s*)?({NAME})/({NAME})=({NAME})\s*$")
 FILE_HEADER = """\
 # Helix -> github.com/{dest_org} private mirrors, maintained by helix-mirror.
-# Comment out a line (put "# " in front) to exclude that repository.
-# Do not rename destinations here once mirrored.
+# Comment out a line (put "# " in front) to skip syncing that repository.
+# Uncomment a line to include it. Do not rename destinations once mirrored.
 """
 
 
@@ -87,6 +81,8 @@ class MirrorTarget:
     org: str
     prefix: str = ""
     source_host: str = ""
+    devs_team: str = DEFAULT_DEVS_TEAM
+    admins_team: str = DEFAULT_ADMINS_TEAM
 
     @classmethod
     def from_args(cls, args):
@@ -95,6 +91,8 @@ class MirrorTarget:
             org=args.dest_org,
             prefix=args.prefix,
             source_host=args.source_host,
+            devs_team=args.devs_team,
+            admins_team=args.admins_team,
         )
 
 
@@ -231,8 +229,112 @@ def append_specs(path, planned, dest_org):
     with path.open("a", encoding="utf-8") as handle:
         if new_file:
             handle.write(FILE_HEADER.format(dest_org=dest_org))
-        for org, repo, dest in planned:
-            handle.write(f"{org}/{repo}={dest}\n")
+        for item in planned:
+            org, repo, dest = item[:3]
+            excluded = bool(item[3]) if len(item) > 3 else False
+            prefix = "# " if excluded else ""
+            handle.write(f"{prefix}{org}/{repo}={dest}\n")
+
+
+def write_specs(path, entries, dest_org):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(FILE_HEADER.format(dest_org=dest_org))
+        for entry in entries:
+            prefix = "# " if entry.excluded else ""
+            handle.write(f"{prefix}{entry.org}/{entry.repo}={entry.dest}\n")
+
+
+def entry_aliases(entry, dest_org):
+    return {
+        entry.dest.lower(),
+        entry.repo.lower(),
+        f"{entry.org}/{entry.repo}".lower(),
+        f"{dest_org}/{entry.dest}".lower(),
+    }
+
+
+def filter_entries_by_repo(entries, dest_org, wanted_repos, path):
+    """Return active entries matching wanted_repos, or exit with a clear reason."""
+    if not wanted_repos:
+        return [e for e in entries if not e.excluded]
+    matched_active = []
+    for wanted in wanted_repos:
+        needle = wanted.strip().lower()
+        hits = [e for e in entries if needle in entry_aliases(e, dest_org)]
+        if not hits:
+            raise SystemExit(
+                f"ERROR: repository {wanted!r} is not in {path}; run ./install.sh to add it"
+            )
+        active_hits = [e for e in hits if not e.excluded]
+        if not active_hits:
+            raise SystemExit(
+                f"ERROR: repository {wanted!r} is commented out in {path}; "
+                "remove the leading '# ' to sync it"
+            )
+        for hit in active_hits:
+            if hit not in matched_active:
+                matched_active.append(hit)
+    return matched_active
+
+
+def parse_selection(answer, candidates):
+    """Parse an interactive selection against [(label, keys_set, value), ...].
+
+    Supports 'all', 'none', 1-based numbers, ranges like '2-5', and names.
+    """
+    raw = answer.strip()
+    if not raw:
+        raise ValueError("enter a selection (or 'all' / 'none')")
+    lowered = raw.lower()
+    if lowered in ("all", "*"):
+        return [value for _, _, value in candidates]
+    if lowered == "none":
+        return []
+    tokens = [t.strip() for t in (raw.split(",") if "," in raw else raw.split()) if t.strip()]
+    if not tokens:
+        raise ValueError("enter a selection")
+    chosen, seen = [], set()
+
+    def add_index(idx):
+        if idx < 1 or idx > len(candidates):
+            raise ValueError(f"number {idx} is out of range (1..{len(candidates)})")
+        if idx not in seen:
+            seen.add(idx)
+            chosen.append(candidates[idx - 1][2])
+
+    for token in tokens:
+        if re.fullmatch(r"\d+", token):
+            add_index(int(token))
+        elif re.fullmatch(r"\d+-\d+", token):
+            start_s, end_s = token.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if start > end:
+                raise ValueError(f"invalid range {token!r}")
+            for idx in range(start, end + 1):
+                add_index(idx)
+        else:
+            needle = token.lower()
+            matches = [i + 1 for i, (_, keys, _) in enumerate(candidates) if needle in keys]
+            if not matches:
+                raise ValueError(f"unknown selection {token!r}")
+            for idx in matches:
+                add_index(idx)
+    return chosen
+
+
+def _prompt_choice(prompt, candidates, default_text=None):
+    while True:
+        try:
+            answer = input(prompt)
+        except EOFError as error:
+            raise SystemExit("ERROR: selection cancelled") from error
+        if not answer.strip() and default_text is not None:
+            answer = default_text
+        try:
+            return parse_selection(answer, candidates)
+        except ValueError as error:
+            log(f"  {error}")
 
 
 def _verify_repo_metadata(dest_host, dest_org, dest):
@@ -327,11 +429,10 @@ def gh_login(dest_host):
     return out.strip()
 
 
-def access_message(login, dest_org, specs, known=None):
+def access_message(login, dest_org, specs, known=None, devs_team=DEFAULT_DEVS_TEAM):
     known = known or {}
     lines = [
-        f"ACCESS NEEDED: these {dest_org} repositories already exist, but your github.com",
-        f"account ({login}) has no access to them, so you cannot mirror or clone them:",
+        f"ACCESS NEEDED: your github.com account ({login}) cannot see these {dest_org} mirrors:",
     ]
     for spec in specs:
         source, dest = spec.split("=", 1)
@@ -339,13 +440,15 @@ def access_message(login, dest_org, specs, known=None):
         if dest.lower() in known:
             line += f"   mirror source: {', '.join(sorted(known[dest.lower()]))}"
         lines.append(line)
-    repo_args = " ".join(f"--repo {spec.split('=', 1)[1]}" for spec in specs)
     lines += [
-        "Ask a teammate with admin rights on them (usually whoever mirrored them first)",
-        "to run this from their helix-mirror folder:",
-        f"    ./grant-access.sh --user {login} {repo_args}",
-        "When access is granted (accept the invitation if GitHub sends one), run ./update.sh;",
-        "the repositories are then cloned automatically.",
+        f"Repository access is shared through the {dest_org} team '{devs_team}' (mirrors are not",
+        f"created by default, to avoid creating stray repositories in github.com/{dest_org}):",
+        f"  1. Make sure {login} is a member of the github.com/{dest_org} organization.",
+        f"  2. Ask a Falcon admin or tech lead to add {login} to '{devs_team}' in GitHub:",
+        f"       https://github.com/orgs/{dest_org}/teams/{devs_team}",
+        "  3. If a repository above is brand-new on Helix and has no mirror yet, ask an admin to run:",
+        "       ./install.sh --create-mirrors --repo <repo>",
+        "When access is granted, run ./update.sh to clone and sync automatically.",
     ]
     return "\n".join(lines)
 
@@ -407,6 +510,21 @@ def split_known_sources(args, specs, recorded, no_access_file):
     return known, keep
 
 
+def _emit_access_guidance(args, specs, recorded, path):
+    known, specs = split_known_sources(args, specs, recorded, path)
+    if not specs:
+        return
+    login = gh_login(args.dest_host)
+    message = access_message(login, args.dest_org, specs, known, devs_team=args.devs_team)
+    log(message)
+    if args.access_repo:
+        url, reason = file_access_request(args.dest_host, args.access_repo, login, message)
+        if url:
+            log(f"Access request filed: {url}")
+        else:
+            log(f"Could not file the request automatically ({reason}); send the text above to a teammate.")
+
+
 def cmd_request_access(args):
     path = no_access_path(args)
     recorded = read_no_access(path)
@@ -420,18 +538,50 @@ def cmd_request_access(args):
     if not specs:
         log("Nothing to request: no repositories are waiting for access.")
         return 0
-    known, specs = split_known_sources(args, specs, recorded, path)
-    if not specs:
-        return 0
-    login = gh_login(args.dest_host)
-    message = access_message(login, args.dest_org, specs, known)
-    log(message)
-    if args.access_repo:
-        url, reason = file_access_request(args.dest_host, args.access_repo, login, message)
-        if url:
-            log(f"Access request filed: {url}")
-        else:
-            log(f"Could not file the request automatically ({reason}); send the text above to a teammate.")
+    _emit_access_guidance(args, specs, recorded, path)
+    return 0
+
+
+def is_mirror_admin(target, login):
+    """Return (True, reason) when login is in admins_team or an org owner of dest_org."""
+    if target.admins_team:
+        code, out, _ = run(
+            ["gh", "api", f"orgs/{target.org}/teams/{target.admins_team}/memberships/{login}",
+             "--jq", ".state"],
+            env_host=target.host,
+        )
+        if code == 0 and out.strip() == "active":
+            return True, f"team {target.org}/{target.admins_team}"
+    code, out, _ = run(
+        ["gh", "api", f"orgs/{target.org}/memberships/{login}", "--jq", "[.role, .state] | @tsv"],
+        env_host=target.host,
+    )
+    if code == 0:
+        role, state = (out.rstrip("\n").split("\t") + ["", ""])[:2]
+        if role == "admin" and state == "active":
+            return True, f"{target.org} org owner"
+    return False, None
+
+
+def require_mirror_admin(target, login=None):
+    """Verify caller has mirror-admin status; return (login, via) or exit."""
+    login = login or gh_login(target.host)
+    ok, via = is_mirror_admin(target, login)
+    if ok:
+        return login, via
+    raise SystemExit(
+        f"ERROR: {login} is not an active member of {target.org}/{target.admins_team} "
+        f"or an owner of {target.org}.\n"
+        f"Mirror creation and team configuration are restricted to Falcon admins and tech leads.\n"
+        f"Ask an admin to add {login} in GitHub:\n"
+        f"    https://github.com/orgs/{target.org}/teams/{target.admins_team}"
+    )
+
+
+def cmd_check_admin(args):
+    target = MirrorTarget.from_args(args)
+    login, via = require_mirror_admin(target)
+    log(f"Admin verified: {login} ({via})")
     return 0
 
 
@@ -457,77 +607,6 @@ def list_admin_mirrors(dest_host, dest_org, prefix):
                 and visibility == "private" and admin == "true"):
             names.add(name)
     return sorted(names, key=str.lower)
-
-
-def lookup_user(dest_host, login):
-    """Return (login, display) for a github.com user account, or raise SystemExit."""
-    if not LOGIN_RE.match(login):
-        raise SystemExit(f"ERROR: {login!r} is not a valid github.com username")
-    code, out, err = run(
-        ["gh", "api", f"users/{login}", "--jq", '[.login, .type, (.name // "")] | @tsv'],
-        env_host=dest_host,
-    )
-    if code != 0:
-        if "Not Found" in err or "404" in err:
-            raise SystemExit(f"ERROR: there is no {dest_host} user named {login}")
-        raise SystemExit(f"ERROR: cannot look up {login}: {err}")
-    found, kind, name = (out.rstrip("\n").split("\t") + [""] * 3)[:3]
-    if kind != "User":
-        raise SystemExit(f"ERROR: {found} is a {kind} account, not a person")
-    return found, f"{found} ({name})" if name else found
-
-
-def existing_access(dest_host, dest_org, repo, login):
-    """Return (role_name, None) for login on the repo, or (None, problem)."""
-    code, out, err = run(
-        ["gh", "api", f"repos/{dest_org}/{repo}/collaborators/{login}/permission",
-         "--jq", "[.permission, (.role_name // .permission)] | @tsv"],
-        env_host=dest_host,
-    )
-    if code != 0:
-        return None, f"cannot read existing access ({last_error_line(err)}); nothing changed"
-    _, _, role = out.rstrip("\n").partition("\t")
-    return role.lower(), None
-
-
-def add_collaborator(dest_host, dest_org, repo, login, permission):
-    """Return ("granted"|"invited"|"already", None) or (None, problem).
-
-    Never lowers access: the PUT below would also change an existing
-    collaborator's permission, so the current level is read first and anyone
-    who already has the requested level or more (or a custom role) is left alone.
-    """
-    role, problem = existing_access(dest_host, dest_org, repo, login)
-    if problem:
-        return None, problem
-    if role not in ROLE_RANK or ROLE_RANK[role] >= PERMISSION_RANK[permission]:
-        return "already", None
-    code, out, err = run(
-        ["gh", "api", "-i", "-X", "PUT", f"repos/{dest_org}/{repo}/collaborators/{login}",
-         "-f", f"permission={permission}"],
-        env_host=dest_host,
-    )
-    if code != 0:
-        problem = last_error_line(err)
-        if "403" in err:
-            problem += " (GSA policy may not allow adding this account; ask a GSA org owner)"
-        return None, problem
-    status = out.split(None, 2)[1] if len(out.split(None, 2)) > 1 else ""
-    return ("invited" if status == "201" else "granted"), None
-
-
-def require_org_member(dest_host, dest_org, login):
-    """Exit unless login is a member of dest_org."""
-    code, _, err = run(["gh", "api", f"orgs/{dest_org}/members/{login}"], env_host=dest_host)
-    if code == 0:
-        return
-    if "Not Found" in err or "404" in err:
-        raise SystemExit(
-            f"ERROR: {login} is not a member of {dest_org}, so private {dest_org} code would be shared "
-            "with an outside account. Ask an org owner to add them to the org, or, if an outside "
-            "collaborator is really intended, add --allow-outside-collaborator."
-        )
-    raise SystemExit(f"ERROR: cannot verify that {login} is a member of {dest_org}: {err}")
 
 
 def require_repo_scope(args, verb):
@@ -558,71 +637,71 @@ def select_admin_mirrors(args):
     admin = list_admin_mirrors(args.dest_host, args.dest_org, args.prefix)
     if args.repo:
         by_lower = {name.lower(): name for name in admin}
+        entries = read_specs(Path(args.repos_file).expanduser())
         repos = []
         for wanted in args.repo:
-            wanted = wanted.split("/")[-1]
-            if wanted.lower() in by_lower:
-                repos.append(by_lower[wanted.lower()])
+            short = wanted.split("/")[-1]
+            candidates = [short]
+            for entry in entries:
+                if wanted.lower() in entry_aliases(entry, args.dest_org):
+                    candidates.insert(0, entry.dest)
+            matched = next((by_lower[c.lower()] for c in candidates if c.lower() in by_lower), None)
+            if matched:
+                if matched not in repos:
+                    repos.append(matched)
             else:
-                log(f"  skip    {args.dest_org}/{wanted}: not a private {args.prefix}* repository you administer")
+                log(f"  skip    {args.dest_org}/{short}: not a private {args.prefix}* repository you administer")
         return repos
     ours = {entry.dest.lower() for entry in read_specs(Path(args.repos_file).expanduser())
             if not entry.excluded}
     return [name for name in admin if name.lower() in ours]
 
 
-def _resolve_grant_user(args, target):
-    login = args.user
-    if not login:
-        if not sys.stdin.isatty():
-            raise SystemExit("ERROR: give the account with --user LOGIN")
-        login = input("Commercial github.com username to grant access to: ").strip().lstrip("@")
-    login, display = lookup_user(target.host, login)
-    if login.lower() == gh_login(target.host).lower():
-        raise SystemExit("ERROR: that is your own account")
-    if not args.allow_outside_collaborator:
-        require_org_member(target.host, target.org, login)
-    return login, display
+def attach_repo_teams(target, repo):
+    """Grant admins_team admin and devs_team push on <org>/<repo>."""
+    pairs = []
+    if target.admins_team:
+        pairs.append((target.admins_team, "admin"))
+    if target.devs_team:
+        pairs.append((target.devs_team, "push"))
+    for team_slug, permission in pairs:
+        code, _, err = run(
+            ["gh", "api", "-X", "PUT",
+             f"orgs/{target.org}/teams/{team_slug}/repos/{target.org}/{repo}",
+             "-f", f"permission={permission}"],
+            env_host=target.host,
+        )
+        if code != 0:
+            return f"team {team_slug} ({permission}): {last_error_line(err)}"
+    return None
 
 
-def _apply_grants(target, repos, login, permission):
-    failed = invited = already = 0
+def cmd_attach_teams(args):
+    require_repo_scope(args, "attach-teams")
+    target = MirrorTarget.from_args(args)
+    require_mirror_admin(target)
+    repos = select_admin_mirrors(args)
+    if not repos:
+        log(f"Nothing to attach: you do not administer any matching private {target.org} mirror.")
+        return 0 if args.all else 1
+    if not args.yes:
+        log_repo_list(target.org, repos)
+        prompt = (
+            f"Attach {target.admins_team} (admin) and {target.devs_team} (push) "
+            f"to these {len(repos)} repositories? [y/N] "
+        )
+        if not confirm_action(prompt, "attach-teams"):
+            return 1
+    failed = 0
     for name in repos:
-        result, problem = add_collaborator(target.host, target.org, name, login, permission)
+        problem = attach_repo_teams(target, name)
         if problem:
             failed += 1
             log(f"  FAIL    {target.org}/{name}: {problem}")
         else:
-            invited += result == "invited"
-            already += result == "already"
-            log(f"  {result:<7} {target.org}/{name}")
-    if invited:
-        log(f"{login} must accept {invited} invitation(s) at https://github.com/notifications or by email.")
-    log(f"{len(repos) - failed - already} granted or invited, {already} already had this access or more, "
-        f"{failed} failed")
+            log(f"  linked  {target.org}/{name} -> {target.admins_team} (admin), {target.devs_team} (push)")
+    log(f"{len(repos) - failed} linked, {failed} failed")
     return 1 if failed else 0
-
-
-def cmd_grant(args):
-    if not args.user and not sys.stdin.isatty():
-        raise SystemExit("ERROR: give the account with --user LOGIN")
-    require_repo_scope(args, "grant")
-    if args.all and args.yes:
-        raise SystemExit("ERROR: --yes needs an explicit --repo list; --all always asks first")
-    target = MirrorTarget.from_args(args)
-    login, display = _resolve_grant_user(args, target)
-
-    repos = select_admin_mirrors(args)
-    if not repos:
-        log(f"Nothing to grant: you do not administer any matching private {target.org} mirror.")
-        log("Only a repository's admins (usually whoever mirrored it) or a GSA org owner can grant access.")
-        return 1
-
-    log_repo_list(target.org, repos)
-    prompt = f"Grant at least {args.permission} access on these {len(repos)} private repositories to {display}? [y/N] "
-    if not args.yes and not confirm_action(prompt, "grant"):
-        return 1
-    return _apply_grants(target, repos, login, args.permission)
 
 
 def desired_ruleset():
@@ -738,19 +817,153 @@ def cmd_protect(args):
     return 1 if failed else 0
 
 
+def _requested_orgs(args):
+    orgs = []
+    raw_items = list(args.org or [])
+    if not raw_items and os.environ.get("HELIX_ORG"):
+        raw_items.append(os.environ["HELIX_ORG"])
+    for item in raw_items:
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                orgs.append(cleaned)
+    for wanted_repo in args.repo or ():
+        if "/" in wanted_repo:
+            org_part = wanted_repo.split("/", 1)[0].strip()
+            if org_part and org_part.lower() != args.dest_org.lower():
+                orgs.append(org_part)
+    return orgs
+
+
+def _select_helix_orgs(args, existing, discovered):
+    """Return set of lowercased Helix org names to include."""
+    by_lower = {}
+    counts = {}
+    for org, _ in discovered:
+        key = org.lower()
+        by_lower.setdefault(key, org)
+        counts[key] = counts.get(key, 0) + 1
+    ordered_keys = sorted(by_lower, key=str.lower)
+
+    explicit = _requested_orgs(args)
+    if explicit:
+        chosen = {o.lower() for o in explicit}
+        for org_name in explicit:
+            if org_name.lower() not in counts:
+                log(f"  note: no non-empty repositories visible under Helix owner '{org_name}'")
+        return chosen
+
+    if not ordered_keys:
+        return set()
+
+    interactive = sys.stdin.isatty() and not args.yes
+    existing_orgs = [k for k in ordered_keys if k in {e.org.lower() for e in existing}]
+    if not interactive:
+        return set(existing_orgs) if existing else set(ordered_keys)
+
+    log(f"Helix organizations/owners visible to you on {args.source_host}:")
+    candidates = []
+    for idx, key in enumerate(ordered_keys, 1):
+        display = by_lower[key]
+        count = counts[key]
+        noun = "repository" if count == 1 else "repositories"
+        log(f"  [{idx}] {display} ({count} {noun})")
+        candidates.append((display, {key}, key))
+
+    default_orgs = existing_orgs or ([ordered_keys[0]] if len(ordered_keys) == 1 else None)
+    default_text = ",".join(by_lower[k] for k in default_orgs) if default_orgs else None
+    suffix = f" [{default_text}]" if default_text else ""
+    prompt = f"Which Helix organization(s) do you want to sync? (number, name, comma list, or 'all'){suffix}: "
+    return set(_prompt_choice(prompt, candidates, default_text=default_text))
+
+
+def _activate_requested_repos(existing, planned, args):
+    """Apply explicit --repo selection to existing and newly planned specs."""
+    wanted_needles = {r.strip().lower() for r in args.repo if r.strip()}
+    updated_existing = []
+    changed_existing = False
+    for entry in existing:
+        if entry.excluded and (wanted_needles & entry_aliases(entry, args.dest_org)):
+            updated_existing.append(SpecEntry(entry.org, entry.repo, entry.dest, False))
+            changed_existing = True
+        else:
+            updated_existing.append(entry)
+    new_entries = []
+    for org, repo, dest in planned:
+        probe = SpecEntry(org, repo, dest, False)
+        matched = bool(wanted_needles & entry_aliases(probe, args.dest_org))
+        new_entries.append(SpecEntry(org, repo, dest, excluded=not matched))
+    return updated_existing, changed_existing, new_entries
+
+
+def _prompt_repo_entries(entries_list, dest_org, default_text="all"):
+    log(f"Repositories available to sync ({len(entries_list)}):")
+    candidates = []
+    for idx, (org, repo, dest) in enumerate(entries_list, 1):
+        log(f"  [{idx}] {org}/{repo} -> {dest_org}/{dest}")
+        keys = {
+            repo.lower(),
+            dest.lower(),
+            f"{org}/{repo}".lower(),
+            f"{dest_org}/{dest}".lower(),
+        }
+        candidates.append((f"{org}/{repo}", keys, (org, repo, dest)))
+    prompt = (
+        "Which repositories do you want to keep synced? "
+        f"('all', 'none', or numbers/ranges/names, e.g. 1,3-5,name) [{default_text}]: "
+    )
+    chosen = set(_prompt_choice(prompt, candidates, default_text=default_text))
+    return [SpecEntry(o, r, d, excluded=(o, r, d) not in chosen) for o, r, d in entries_list]
+
+
 def cmd_discover(args):
     path = Path(args.repos_file).expanduser()
     existing = read_specs(path)
     discovered, empty = discover_helix(args.source_host)
-    planned = assign_names(existing, discovered, args.prefix)
     log(f"Helix repositories visible to you: {len(discovered)} (+{len(empty)} empty, skipped)")
-    if planned:
-        append_specs(path, planned, args.dest_org)
-        log(f"New repositories added to {path}: {len(planned)}")
-        for org, repo, dest in planned:
-            log(f"  {org}/{repo} -> {args.dest_org}/{dest}")
+
+    selected_orgs = _select_helix_orgs(args, existing, discovered)
+    filtered = [(org, repo) for org, repo in discovered if org.lower() in selected_orgs]
+    planned = assign_names(existing, filtered, args.prefix)
+    interactive = sys.stdin.isatty() and not args.yes
+
+    if args.repo:
+        updated_existing, changed_existing, new_entries = _activate_requested_repos(existing, planned, args)
+        if changed_existing:
+            write_specs(path, updated_existing + new_entries, args.dest_org)
+        elif new_entries:
+            append_specs(path, new_entries, args.dest_org)
+        active_new = [e for e in new_entries if not e.excluded]
+        if active_new or changed_existing:
+            log(f"Updated {path} for requested --repo selection.")
+        return 0
+
+    if args.select and interactive:
+        in_orgs = [(e.org, e.repo, e.dest) for e in existing if e.org.lower() in selected_orgs] + planned
+        other_orgs = [e for e in existing if e.org.lower() not in selected_orgs]
+        if in_orgs:
+            chosen_entries = _prompt_repo_entries(in_orgs, args.dest_org, default_text="all")
+            write_specs(path, other_orgs + chosen_entries, args.dest_org)
+            active_count = sum(1 for e in chosen_entries if not e.excluded)
+            log(f"Saved {active_count} active and {len(chosen_entries) - active_count} commented-out "
+                f"repositories in {path}")
+        return 0
+
+    if not planned:
+        log(f"No new repositories in selected Helix organization(s); {path} is up to date")
+        return 0
+
+    if interactive:
+        new_entries = _prompt_repo_entries(planned, args.dest_org, default_text="all")
     else:
-        log(f"No new repositories; {path} is up to date")
+        new_entries = [SpecEntry(org, repo, dest, excluded=False) for org, repo, dest in planned]
+
+    append_specs(path, new_entries, args.dest_org)
+    active_added = [e for e in new_entries if not e.excluded]
+    excluded_added = len(new_entries) - len(active_added)
+    log(f"Added to {path}: {len(active_added)} active, {excluded_added} commented out")
+    for entry in active_added:
+        log(f"  {entry.org}/{entry.repo} -> {args.dest_org}/{entry.dest}")
     return 0
 
 
@@ -759,92 +972,128 @@ def _write_spec_lines(path_str, specs):
         Path(path_str).write_text("".join(f"{s}\n" for s in specs), encoding="utf-8")
 
 
-def _plan_one_entry(target, entry, no_access):
-    """Classify one active SpecEntry into ('unsafe'|'waiting'|'mirrored'|'pending', value, became_visible)."""
+def _plan_one_entry(target, entry, no_access, allow_create):
+    """Classify one active SpecEntry into ('unsafe'|'waiting'|'mirrored'|'pending', value, became_visible, newly_missing)."""
     source = (target.source_host, entry.org, entry.repo)
     state, problem = check_destination(
         target.host, target.org, entry.dest, source=source, prefix=target.prefix
     )
     if problem:
         log(f"  UNSAFE  {entry.org}/{entry.repo} -> {entry.dest}: {problem}")
-        return "unsafe", problem, False
+        return "unsafe", problem, False, False
     became_visible = False
-    if entry.dest.lower() in no_access:
+    in_no_access = entry.dest.lower() in no_access
+    if in_no_access and not (allow_create and state == "new"):
         if state == "new":
-            log(f"  no access {entry.org}/{entry.repo} -> {target.org}/{entry.dest} (exists; waiting for access)")
-            return "waiting", entry.dest, False
+            log(f"  no access {entry.org}/{entry.repo} -> {target.org}/{entry.dest} (waiting for access)")
+            return "waiting", entry.dest, False, False
         became_visible = True
     if state == "mirrored":
         log(f"  ok      {entry.org}/{entry.repo} -> {target.org}/{entry.dest} (private, mirrored)")
-        return "mirrored", entry.spec, became_visible
+        return "mirrored", entry.spec, became_visible, False
+    if not allow_create:
+        log(f"  no access {entry.org}/{entry.repo} -> {target.org}/{entry.dest} "
+            f"(not visible; request '{target.devs_team}' team access or admin mirror)")
+        return "waiting", entry.dest, False, not in_no_access
     log(f"  to do   {entry.org}/{entry.repo} -> {target.org}/{entry.dest} ({state})")
-    return "pending", entry.spec, became_visible
+    return "pending", entry.spec, became_visible, False
 
 
 def cmd_plan(args):
     path = Path(args.repos_file).expanduser()
-    entries = [e for e in read_specs(path) if not e.excluded]
+    all_entries = read_specs(path)
+    entries = filter_entries_by_repo(all_entries, args.dest_org, args.repo, path)
     if not entries:
-        log(f"ERROR: no active repositories in {path}")
+        log(f"ERROR: no active repositories in {path} (uncomment lines or run ./install.sh --select)")
         return 2
     target = MirrorTarget.from_args(args)
     no_access_file = no_access_path(args)
     no_access = read_no_access(no_access_file)
     buckets = {"unsafe": [], "waiting": [], "mirrored": [], "pending": []}
-    visible_now = []
+    visible_now, newly_missing = [], []
     for entry in entries:
-        kind, value, became_visible = _plan_one_entry(target, entry, no_access)
+        kind, value, became_visible, is_newly_missing = _plan_one_entry(
+            target, entry, no_access, allow_create=args.create
+        )
         buckets[kind].append(value)
         if became_visible:
             visible_now.append(entry.dest.lower())
+        if is_newly_missing:
+            newly_missing.append(entry)
     _write_spec_lines(args.pending_out, buckets["pending"])
     _write_spec_lines(args.mirrored_out, buckets["mirrored"])
+
+    updated_no_access = {d: s for d, s in no_access.items() if d not in visible_now}
+    for entry in newly_missing:
+        updated_no_access[entry.dest.lower()] = entry.spec
+    if visible_now or newly_missing:
+        write_no_access(no_access_file, updated_no_access.values())
     if visible_now:
-        write_no_access(no_access_file, [s for d, s in no_access.items() if d not in visible_now])
         log(f"Access granted since the last run: {len(visible_now)}")
-    summary = f"{len(entries)} active, {len(buckets['pending'])} need a first mirror, {len(buckets['unsafe'])} unsafe"
+
+    if args.create:
+        summary = f"{len(entries)} checked, {len(buckets['pending'])} need a first mirror, {len(buckets['unsafe'])} unsafe"
+    else:
+        summary = f"{len(entries)} checked, {len(buckets['mirrored'])} ready to sync, {len(buckets['unsafe'])} unsafe"
     if buckets["waiting"]:
         summary += f", {len(buckets['waiting'])} waiting for access"
     log(summary)
-    if buckets["waiting"]:
-        log("  Ask a teammate who administers them to run ./grant-access.sh for you;")
-        log("  ./request-access.sh prints (and, where possible, files) the request again.")
+
+    if newly_missing:
+        _emit_access_guidance(
+            args, sorted((e.spec for e in newly_missing), key=str.lower), updated_no_access, no_access_file
+        )
+    elif buckets["waiting"]:
+        log(f"  Ask a Falcon admin to add your account to '{target.devs_team}' "
+            f"(https://github.com/orgs/{target.org}/teams/{target.devs_team});")
+        log("  ./request-access.sh prints (and, where configured, files) the request again.")
     return 1 if buckets["unsafe"] else 0
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("discover", "plan", "request-access", "grant", "protect"))
+    parser.add_argument(
+        "command",
+        choices=("discover", "plan", "check-admin", "attach-teams", "request-access", "protect"),
+    )
     parser.add_argument("--repos-file", default=os.environ.get(
         "HELIX_MIRROR_REPOS", str(Path.home() / ".config" / "helix-mirror" / "repos.txt")))
     parser.add_argument("--no-access-file", help="default: no-access.txt next to the repos file")
-    parser.add_argument("--source-host", default=os.environ.get("HELIX_HOST", "github.helix.gsa.gov"))
-    parser.add_argument("--dest-host", default=os.environ.get("GITHUB_DEST_HOST", "github.com"))
-    parser.add_argument("--dest-org", default=os.environ.get("GITHUB_DEST_ORG", "GSA"))
-    parser.add_argument("--prefix", default=os.environ.get("HELIX_MIRROR_PREFIX", "falcon-"))
+    parser.add_argument("--source-host", default=os.environ.get("HELIX_HOST", DEFAULT_SOURCE_HOST))
+    parser.add_argument("--dest-host", default=os.environ.get("GITHUB_DEST_HOST", DEFAULT_DEST_HOST))
+    parser.add_argument("--dest-org", default=os.environ.get("GITHUB_DEST_ORG", DEFAULT_DEST_ORG))
+    parser.add_argument("--prefix", default=os.environ.get("HELIX_MIRROR_PREFIX", DEFAULT_PREFIX))
+    parser.add_argument("--devs-team", default=os.environ.get("HELIX_MIRROR_DEVS_TEAM", DEFAULT_DEVS_TEAM),
+                        help=f"team given push access on mirrors (default: {DEFAULT_DEVS_TEAM})")
+    parser.add_argument("--admins-team", default=os.environ.get("HELIX_MIRROR_ADMINS_TEAM", DEFAULT_ADMINS_TEAM),
+                        help=f"team given admin access on mirrors (default: {DEFAULT_ADMINS_TEAM})")
+    parser.add_argument("--org", action="append",
+                        help="discover: Helix organization/owner to include (repeatable)")
+    parser.add_argument("--select", action="store_true",
+                        help="discover: interactively choose which repositories stay active")
+    parser.add_argument("--create", action="store_true",
+                        help="plan: classify missing destinations as pending creation (admin workflow)")
     parser.add_argument("--pending-out", help="write specs needing a first mirror here")
     parser.add_argument("--mirrored-out", help="write specs already mirrored and private here")
     parser.add_argument("--conflicts", help="request-access: specs whose destination name is taken")
     parser.add_argument("--access-repo", default=os.environ.get("HELIX_MIRROR_ACCESS_REPO", DEFAULT_ACCESS_REPO),
                         help="private github.com repo for access-request issues (empty: never file)")
-    parser.add_argument("--user", help="grant: github.com username to add")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--repo", action="append", help="grant/protect: this repository (repeatable)")
+    scope.add_argument("--repo", action="append",
+                       help="discover/plan/attach-teams/protect: limit to this repository (repeatable)")
     scope.add_argument("--all", action="store_true",
-                       help="grant/protect: every mirror in your repos file that you administer")
-    parser.add_argument("--permission", choices=PERMISSIONS, default="pull", help="grant: default pull (read)")
-    parser.add_argument("--allow-outside-collaborator", action="store_true",
-                        help="grant: allow an account that is not a member of the destination org")
+                       help="attach-teams/protect: every mirror in your repos file that you administer")
     parser.add_argument("--yes", action="store_true",
-                        help="grant (needs --repo) / protect: do not ask for confirmation")
+                        help="do not ask for interactive prompts/confirmations")
     return parser
 
 
 COMMANDS = {
     "discover": cmd_discover,
     "plan": cmd_plan,
+    "check-admin": cmd_check_admin,
+    "attach-teams": cmd_attach_teams,
     "request-access": cmd_request_access,
-    "grant": cmd_grant,
     "protect": cmd_protect,
 }
 

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Ask for access to GSA mirrors that already exist but your github.com account
-# cannot see (install.sh/update.sh report these as "no access"). Files an issue
-# in $HELIX_MIRROR_ACCESS_REPO when that repository is private, and always
-# prints the request and the exact command for a teammate to run.
+# Print (and, when $HELIX_MIRROR_ACCESS_REPO points to a private repository,
+# file) instructions for requesting access to GSA mirrors your github.com
+# account cannot see yet via the 'falcon-devs' team.
 #
 # Usage: ./request-access.sh
 source "$(dirname "$0")/common.sh"

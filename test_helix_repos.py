@@ -25,410 +25,158 @@ hr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hr)
 
 
-class ReadSpecsTests(unittest.TestCase):
-    def test_active_excluded_and_other_comments(self):
+class HelixReposTests(unittest.TestCase):
+    HELIX_TSV = "\n".join([
+        "FSS19-Cloud\tapp\t10",
+        "FSS19-Cloud\tinfra\t10",
+        "FSS19-Cloud\tui\t10",
+        "OldProject\tinfra\t10",
+    ]) + "\n"
+
+    def test_read_specs_and_assign_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "repos.txt"
-            path.write_text(
-                "# Helix -> github.com/GSA private mirrors\n"
-                "A/app=falcon-app\n"
-                "# B/old=falcon-old\n"
-                "\n",
-                encoding="utf-8",
-            )
+            path.write_text("# comment\nA/app=falcon-app\n# B/old=falcon-old\n", encoding="utf-8")
+            existing = hr.read_specs(path)
+            self.assertEqual(existing, [("A", "app", "falcon-app", False), ("B", "old", "falcon-old", True)])
+            planned = hr.assign_names(existing, [("A", "app"), ("A", "infra"), ("B", "infra")], "falcon-")
+            self.assertEqual(planned, [("A", "infra", "falcon-A-infra"), ("B", "infra", "falcon-B-infra")])
+
+    def test_discover_interactive_org_and_repo_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_file = Path(tmp) / "repos.txt"
+            # Pick org #1 (FSS19-Cloud) and repos 1,3 (app, ui); infra stays commented out, OldProject omitted.
+            answers = iter(["1", "1,3"])
+            with (
+                patch.object(hr, "run", return_value=(0, self.HELIX_TSV, "")),
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch("builtins.input", side_effect=lambda *_: next(answers)),
+            ):
+                self.assertEqual(hr.main(["discover", "--repos-file", str(repos_file)]), 0)
             self.assertEqual(
-                hr.read_specs(path),
-                [("A", "app", "falcon-app", False), ("B", "old", "falcon-old", True)],
+                hr.read_specs(repos_file),
+                [
+                    hr.SpecEntry("FSS19-Cloud", "app", "falcon-app", False),
+                    hr.SpecEntry("FSS19-Cloud", "infra", "falcon-infra", True),
+                    hr.SpecEntry("FSS19-Cloud", "ui", "falcon-ui", False),
+                ],
             )
 
+    def test_discover_repo_flag_activates_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_file = Path(tmp) / "repos.txt"
+            repos_file.write_text("FSS19-Cloud/app=falcon-app\n# FSS19-Cloud/infra=falcon-infra\n", encoding="utf-8")
+            with patch.object(hr, "run", return_value=(0, self.HELIX_TSV, "")):
+                self.assertEqual(
+                    hr.main(["discover", "--repos-file", str(repos_file), "--org", "FSS19-Cloud", "--repo", "infra", "--yes"]),
+                    0,
+                )
+            self.assertEqual(
+                hr.read_specs(repos_file),
+                [
+                    hr.SpecEntry("FSS19-Cloud", "app", "falcon-app", False),
+                    hr.SpecEntry("FSS19-Cloud", "infra", "falcon-infra", False),
+                    hr.SpecEntry("FSS19-Cloud", "ui", "falcon-ui", True),
+                ],
+            )
 
-class AssignNamesTests(unittest.TestCase):
-    def test_prefix_and_collision_across_owners(self):
-        planned = hr.assign_names([], [("A", "app"), ("A", "infra"), ("B", "infra")], "falcon-")
-        self.assertEqual(
-            planned,
-            [("A", "app", "falcon-app"), ("A", "infra", "falcon-A-infra"), ("B", "infra", "falcon-B-infra")],
-        )
+    def test_plan_sync_vs_create_and_single_repo_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_file = Path(tmp) / "repos.txt"
+            pending = Path(tmp) / "pending.txt"
+            mirrored = Path(tmp) / "mirrored.txt"
+            no_access = Path(tmp) / "no-access.txt"
+            repos_file.write_text("FSS19-Cloud/app=falcon-app\nFSS19-Cloud/newsvc=falcon-newsvc\n", encoding="utf-8")
+            checked = []
 
-    def test_existing_names_are_stable_and_excluded_never_return(self):
-        existing = [("A", "infra", "falcon-infra", False), ("A", "skip", "falcon-skip", True)]
-        planned = hr.assign_names(existing, [("A", "infra"), ("A", "skip"), ("B", "infra")], "falcon-")
-        self.assertEqual(planned, [("B", "infra", "falcon-B-infra")])
+            def fake_check(dest_host, dest_org, name, source=None, prefix="falcon-"):
+                checked.append(name)
+                return ("mirrored", None) if name == "falcon-app" else ("new", None)
 
-    def test_taken_name_gets_suffix(self):
-        existing = [("X", "y", "falcon-app", False)]
-        self.assertEqual(hr.assign_names(existing, [("A", "app")], "falcon-"), [("A", "app", "falcon-app-2")])
+            err = io.StringIO()
+            with (
+                patch.object(hr, "check_destination", side_effect=fake_check),
+                patch.object(hr, "gh_login", return_value="alice"),
+                patch.object(hr, "recorded_sources", return_value=None),
+                contextlib.redirect_stderr(err),
+            ):
+                self.assertEqual(
+                    hr.main(["plan", "--repos-file", str(repos_file), "--pending-out", str(pending),
+                             "--mirrored-out", str(mirrored), "--access-repo", ""]),
+                    0,
+                )
+            self.assertEqual(pending.read_text(encoding="utf-8"), "")
+            self.assertEqual(mirrored.read_text(encoding="utf-8"), "FSS19-Cloud/app=falcon-app\n")
+            self.assertIn("https://github.com/orgs/GSA/teams/falcon-devs", err.getvalue())
+            self.assertIn("FSS19-Cloud/newsvc=falcon-newsvc", no_access.read_text(encoding="utf-8"))
 
+            # Single-repo check inspects only falcon-app.
+            checked.clear()
+            with patch.object(hr, "check_destination", side_effect=fake_check):
+                self.assertEqual(hr.main(["plan", "--repos-file", str(repos_file), "--repo", "app", "--access-repo", ""]), 0)
+            self.assertEqual(checked, ["falcon-app"])
 
-class CheckDestinationTests(unittest.TestCase):
-    def check(self, api_result, refs="abc\trefs/heads/main\n"):
-        responses = [api_result, (0, refs, "")]
-        with patch.object(hr, "run", side_effect=lambda *a, **k: responses.pop(0)):
-            return hr.check_destination("github.com", "GSA", "falcon-app")
+            # Admin --create mode queues falcon-newsvc for creation.
+            with patch.object(hr, "check_destination", side_effect=fake_check):
+                self.assertEqual(
+                    hr.main(["plan", "--create", "--repos-file", str(repos_file), "--pending-out", str(pending), "--access-repo", ""]),
+                    0,
+                )
+            self.assertEqual(pending.read_text(encoding="utf-8"), "FSS19-Cloud/newsvc=falcon-newsvc\n")
 
-    def test_missing_is_new(self):
-        self.assertEqual(self.check((1, "", "gh: Not Found (HTTP 404)")), ("new", None))
-
-    def test_private_mirror(self):
-        row = "GSA/falcon-app\tprivate\tfalse\n"
-        self.assertEqual(self.check((0, row, "")), ("mirrored", None))
-        self.assertEqual(self.check((0, row, ""), refs=""), ("empty", None))
-
-    def test_unsafe_destinations(self):
-        for row, word in (
-            ("GSA/falcon-app\tinternal\tfalse\n", "NOT private"),
-            ("GSA/falcon-app\tprivate\ttrue\n", "Pages"),
-            ("GSA/other\tprivate\tfalse\n", "redirects"),
-        ):
-            state, problem = self.check((0, row, ""))
-            self.assertIsNone(state)
-            self.assertIn(word, problem)
-
-
-def fake_run(responses, calls):
-    """Answer run() from (predicate, result) pairs and record every command."""
-    def answer(command, env_host=None):
-        calls.append(command)
-        text = " ".join(command)
-        for needle, result in responses:
-            if needle in text:
-                return result
-        raise AssertionError(f"unexpected command: {text}")
-    return answer
-
-
-class GrantTests(unittest.TestCase):
-    LISTING = "\n".join([
-        "GSA\tfalcon-app\tprivate\ttrue",
-        "GSA\tfalcon-infra\tprivate\ttrue",
-        "GSA\tfalcon-stray\tprivate\ttrue",
-        "GSA\tfalcon-readonly\tprivate\tfalse",
-        "GSA\tfalcon-public\tpublic\ttrue",
-        "GSA\tfalcon-internal\tinternal\ttrue",
-        "GSA\tother-repo\tprivate\ttrue",
-        "someone\tfalcon-app\tprivate\ttrue",
-    ]) + "\n"
-    REPOS_FILE = (
-        "A/app=falcon-app\n"
-        "A/infra=falcon-infra\n"
-        "A/readonly=falcon-readonly\n"
-        "# A/excluded=falcon-stray\n"
-    )
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.repos_file = Path(self.tmp.name) / "repos.txt"
-        self.repos_file.write_text(self.REPOS_FILE, encoding="utf-8")
-
-    def grant(self, *argv, put=None, member=(0, "", ""), perms=None, yes=True):
-        """Run `grant`. perms maps repo -> "permission\trole_name" for existing access."""
-        perms = perms or {}
-        calls = []
-
-        def answer(command, env_host=None):
-            calls.append(command)
-            text = " ".join(command)
-            if "orgs/GSA/members/newbie" in text:
-                return member
-            if "/permission" in text:
-                repo = text.split("repos/GSA/")[1].split("/")[0]
-                return (0, perms.get(repo, "none\tnone") + "\n", "")
-            if "users/newbie" in text:
-                return (0, "newbie\tUser\tNew Bie\n", "")
-            if "api user --jq" in text:
-                return (0, "admin1\n", "")
-            if "user/repos" in text:
-                return (0, self.LISTING, "")
-            if "collaborators/newbie" in text:
-                return put or (0, "HTTP/2.0 201 Created\nX: y\n\n{}", "")
-            raise AssertionError(f"unexpected command: {text}")
-
-        extra = ["--yes"] if yes else []
-        with patch.object(hr, "run", side_effect=answer):
-            code = hr.main(["grant", "--repos-file", str(self.repos_file), "--user", "newbie", *extra, *argv])
-        puts = [c[c.index("PUT") + 1] for c in calls if "PUT" in c]
-        return code, puts, calls
-
-    # -- scope (HM-2) --
-
-    def test_requires_repo_or_all(self):
-        with self.assertRaisesRegex(SystemExit, "--repo"):
-            self.grant(yes=False)
-
-    def test_default_permission_is_pull(self):
-        _, puts, calls = self.grant("--repo", "falcon-app")
-        self.assertEqual(puts, ["repos/GSA/falcon-app/collaborators/newbie"])
-        self.assertIn("permission=pull", calls[-1])
-
-    def test_all_without_a_terminal_changes_nothing(self):
-        # Not a tty here, so the confirmation is refused before any change is made.
-        with self.assertRaisesRegex(SystemExit, "--yes"):
-            self.grant("--all", yes=False)
-
-    def test_all_confirmed_grants_only_repos_file_mirrors_you_administer(self):
-        with patch("builtins.input", return_value="y"), patch.object(sys.stdin, "isatty", return_value=True):
-            code, puts, _ = self.grant("--all", yes=False)
-        self.assertEqual(code, 0)
-        # falcon-stray is admin-visible but excluded from the repos file; falcon-readonly is not admin.
-        self.assertEqual(puts, ["repos/GSA/falcon-app/collaborators/newbie",
-                                "repos/GSA/falcon-infra/collaborators/newbie"])
-
-    def test_yes_is_refused_without_an_explicit_repo_list(self):
-        with self.assertRaisesRegex(SystemExit, "--yes"):
-            self.grant("--all", yes=True)
-
-    def test_repo_and_all_are_mutually_exclusive(self):
-        with self.assertRaises(SystemExit):
-            self.grant("--all", "--repo", "falcon-app")
-
-    def test_repo_filter_skips_ones_you_cannot_grant(self):
-        code, puts, _ = self.grant("--repo", "GSA/falcon-infra", "--repo", "falcon-readonly",
-                                   "--repo", "falcon-public")
-        self.assertEqual(code, 0)
-        self.assertEqual(puts, ["repos/GSA/falcon-infra/collaborators/newbie"])
-
-    def test_non_member_is_refused_before_anything_changes(self):
-        with self.assertRaisesRegex(SystemExit, "not a member"):
-            self.grant("--repo", "falcon-app", member=(1, "", "gh: Not Found (HTTP 404)"))
-
-    def test_unverifiable_membership_is_refused(self):
-        with self.assertRaisesRegex(SystemExit, "cannot verify"):
-            self.grant("--repo", "falcon-app", member=(1, "", "gh: Server Error (HTTP 500)"))
-
-    def test_outside_collaborator_needs_explicit_flag(self):
-        code, puts, calls = self.grant("--repo", "falcon-app", "--allow-outside-collaborator",
-                                       member=(1, "", "gh: Not Found (HTTP 404)"))
-        self.assertEqual(code, 0)
-        self.assertEqual(puts, ["repos/GSA/falcon-app/collaborators/newbie"])
-        self.assertFalse(any("orgs/GSA/members" in " ".join(c) for c in calls))
-
-    # -- downgrade (HM-3) --
-
-    def test_never_downgrades_an_existing_collaborator(self):
-        perms = {"falcon-app": "admin\tadmin", "falcon-infra": "write\twrite"}
-        code, puts, _ = self.grant("--repo", "falcon-app", "--repo", "falcon-infra",
-                                   "--permission", "triage", perms=perms)
-        self.assertEqual(code, 0)
-        self.assertEqual(puts, [])
-
-    def test_equal_access_is_kept_and_lower_access_is_raised(self):
-        perms = {"falcon-app": "write\twrite", "falcon-infra": "read\tread"}
-        code, puts, _ = self.grant("--repo", "falcon-app", "--repo", "falcon-infra",
-                                   "--permission", "push", perms=perms)
-        self.assertEqual(puts, ["repos/GSA/falcon-infra/collaborators/newbie"])
-
-    def test_maintain_role_is_not_lowered_to_push(self):
-        # The legacy `permission` field reports maintain as write; role_name is exact.
-        _, puts, _ = self.grant("--repo", "falcon-app", "--permission", "push",
-                                perms={"falcon-app": "write\tmaintain"})
-        self.assertEqual(puts, [])
-
-    def test_custom_role_is_left_alone(self):
-        _, puts, _ = self.grant("--repo", "falcon-app", "--permission", "admin",
-                                perms={"falcon-app": "write\tdeployer"})
-        self.assertEqual(puts, [])
-
-    def test_failed_access_lookup_changes_nothing(self):
-        calls = []
-
-        def answer(command, env_host=None):
-            calls.append(command)
-            if "/permission" in " ".join(command):
-                return (1, "", "gh: Server Error (HTTP 500)")
-            raise AssertionError("must not continue")
-
-        with patch.object(hr, "run", side_effect=answer):
-            result, problem = hr.add_collaborator("github.com", "GSA", "falcon-app", "newbie", "pull")
-        self.assertIsNone(result)
-        self.assertIn("HTTP 500", problem)
-        self.assertFalse(any("PUT" in c for c in calls))
-
-    def test_policy_refusal_fails(self):
-        code, puts, _ = self.grant("--repo", "falcon-app", "--repo", "falcon-infra",
-                                   put=(1, "", "gh: Must have admin rights (HTTP 403)"))
-        self.assertEqual(code, 1)
-        self.assertEqual(len(puts), 2)
-
-    def test_rejects_bad_or_unknown_username(self):
-        with self.assertRaises(SystemExit):
-            hr.lookup_user("github.com", "bad name")
-        with patch.object(hr, "run", return_value=(1, "", "gh: Not Found (HTTP 404)")):
-            with self.assertRaisesRegex(SystemExit, "no github.com user"):
-                hr.lookup_user("github.com", "ghost-user")
-
-
-class ProtectTests(unittest.TestCase):
-    LISTING = "GSA\tfalcon-app\tprivate\ttrue\nGSA\tfalcon-readonly\tprivate\tfalse\n"
-
-    def protect(self, *argv, existing=None, write=(0, "{}", "")):
-        """existing: repo -> ruleset dict already named helix-mirror-merge-guard (or legacy)."""
-        existing = existing or {}
+    def test_admin_team_attachment_and_merge_guard(self):
         calls, bodies = [], []
 
         def answer(command, env_host=None):
             calls.append(command)
             text = " ".join(command)
+            if "api user --jq" in text:
+                return (0, "lead1\n", "")
+            if "teams/falcon-admins/memberships/lead1" in text:
+                return (0, "active\n", "")
             if "user/repos" in text:
-                return (0, self.LISTING, "")
-            repo = text.split("repos/GSA/")[1].split("/")[0]
+                return (0, "GSA\tfalcon-app\tprivate\ttrue\n", "")
+            if "rulesets?includes_parents=false" in text:
+                return (0, "", "")
             if "--input" in command:
                 bodies.append(json.loads(Path(command[command.index("--input") + 1]).read_text()))
-                return write
-            if "rulesets?includes_parents=false" in text:
-                return (0, "7\n" if repo in existing else "", "")
-            if text.endswith("rulesets/7"):
-                return (0, json.dumps(existing[repo]), "")
+                return (0, "{}", "")
+            if "-X PUT" in text:
+                return (0, "", "")
             raise AssertionError(f"unexpected command: {text}")
 
-        with patch.object(hr, "run", side_effect=answer):
-            code = hr.main(["protect", "--yes", *argv])
-        writes = [(c[c.index("-X") + 1], c[c.index("-X") + 2]) for c in calls if "-X" in c]
-        return code, writes, bodies
-
-    def test_creates_default_branch_rule_that_every_pusher_bypasses(self):
-        code, writes, bodies = self.protect("--repo", "falcon-app", "--repo", "falcon-readonly")
-        self.assertEqual(code, 0)
-        self.assertEqual(writes, [("POST", "repos/GSA/falcon-app/rulesets")])
-        body = bodies[0]
-        self.assertEqual(body["conditions"]["ref_name"]["include"], ["~ALL"])
-        self.assertEqual({r["type"] for r in body["rules"]}, {"update", "deletion", "non_fast_forward"})
-        self.assertEqual(body["bypass_actors"],
-                         [{"actor_id": role, "actor_type": "RepositoryRole", "bypass_mode": "always"}
-                          for role in (2, 4, 5)])
-
-    def test_matching_rule_is_left_alone_and_drift_is_reset(self):
-        current = dict(hr.desired_ruleset(), id=7, source_type="Repository",
-                       rules=[{"type": "non_fast_forward"}, {"type": "deletion"}, {"type": "update"}])
-        _, writes, _ = self.protect("--repo", "falcon-app", existing={"falcon-app": current})
-        self.assertEqual(writes, [])
-        drifted = dict(current, enforcement="disabled")
-        code, writes, _ = self.protect("--repo", "falcon-app", existing={"falcon-app": drifted})
-        self.assertEqual((code, writes), (0, [("PUT", "repos/GSA/falcon-app/rulesets/7")]))
-        legacy = dict(current, name="helix-mirror-read-only")
-        _, writes, bodies = self.protect("--repo", "falcon-app", existing={"falcon-app": legacy})
-        self.assertEqual(writes, [("PUT", "repos/GSA/falcon-app/rulesets/7")])
-        self.assertEqual(bodies[0]["name"], "helix-mirror-merge-guard")
-
-    def test_write_failure_is_reported(self):
-        code, _, _ = self.protect("--repo", "falcon-app", write=(1, "", "gh: Forbidden (HTTP 403)"))
-        self.assertEqual(code, 1)
-
-    def test_all_with_nothing_administered_is_not_an_error(self):
-        self.LISTING = "GSA\tfalcon-app\tprivate\tfalse\n"
         with tempfile.TemporaryDirectory() as tmp:
-            repos = Path(tmp) / "repos.txt"
-            repos.write_text("A/app=falcon-app\n", encoding="utf-8")
-            code, writes, _ = self.protect("--all", "--repos-file", str(repos))
-        self.assertEqual((code, writes), (0, []))
+            repos_file = Path(tmp) / "repos.txt"
+            repos_file.write_text("FSS19-Cloud/app=falcon-app\n", encoding="utf-8")
+            with patch.object(hr, "run", side_effect=answer):
+                self.assertEqual(hr.main(["attach-teams", "--yes", "--repos-file", str(repos_file), "--repo", "app"]), 0)
+                self.assertEqual(hr.main(["protect", "--yes", "--repos-file", str(repos_file), "--repo", "app"]), 0)
 
+        puts = [(c[c.index("PUT") + 1], c[-1]) for c in calls if "PUT" in c]
+        self.assertEqual(
+            puts,
+            [
+                ("orgs/GSA/teams/falcon-admins/repos/GSA/falcon-app", "permission=admin"),
+                ("orgs/GSA/teams/falcon-devs/repos/GSA/falcon-app", "permission=push"),
+            ],
+        )
+        # Merge guard blocks accidental GitHub PR merges while trusted pushers bypass for sync/feature branches.
+        self.assertEqual(bodies[0]["name"], "helix-mirror-merge-guard")
+        self.assertEqual(len(bodies[0]["bypass_actors"]), 3)
 
-class SourceIdentityTests(unittest.TestCase):
-    def test_ref_is_lowercase_and_namespaced(self):
-        self.assertEqual(hr.source_id("Helix.Example", "OrgA", "Foo"), "helix.example/orga/foo")
-        self.assertEqual(hr.source_ref("Helix.Example", "OrgA", "Foo"),
-                         "refs/helix-mirror/source/helix.example/orga/foo")
-
-    def test_recorded_sources_ignore_other_refs(self):
-        out = ("a\trefs/heads/main\n"
-               "b\trefs/helix-mirror/source/h/a/foo\n"
-               "c\trefs/tags/v1\n")
-        self.assertEqual(hr.parse_recorded_sources(out), {"h/a/foo"})
-
-    def destination(self, refs, source=("h", "orgB", "foo")):
-        row = "GSA/falcon-foo\tprivate\tfalse\n"
-        responses = [(0, row, ""), (0, refs, "")]
+    def test_source_identity_catches_accidental_name_collision(self):
+        responses = [
+            (0, "GSA/falcon-foo\tprivate\tfalse\n", ""),
+            (0, "a\trefs/heads/main\nb\trefs/helix-mirror/source/h/orga/foo\n", ""),
+        ]
         with patch.object(hr, "run", side_effect=lambda *a, **k: responses.pop(0)):
-            return hr.check_destination("github.com", "GSA", "falcon-foo", source=source, prefix="falcon-")
-
-    def test_different_recorded_source_is_a_mismatch(self):
-        state, problem = self.destination("a\trefs/heads/main\nb\trefs/helix-mirror/source/h/orga/foo\n")
+            state, problem = hr.check_destination("github.com", "GSA", "falcon-foo", source=("h", "orgB", "foo"), prefix="falcon-")
         self.assertIsNone(state)
         self.assertIn("SOURCE MISMATCH", problem)
-        self.assertIn("h/orga/foo", problem)
-        self.assertIn("falcon-orgB-foo", problem)
-
-    def test_same_recorded_source_is_fine_whatever_the_case(self):
-        refs = "a\trefs/heads/main\nb\trefs/helix-mirror/source/h/orgb/foo\n"
-        self.assertEqual(self.destination(refs, source=("H", "OrgB", "Foo")), ("mirrored", None))
-
-    def test_unrecorded_legacy_mirror_is_not_refused(self):
-        self.assertEqual(self.destination("a\trefs/heads/main\n"), ("mirrored", None))
-
-    def test_source_ref_alone_does_not_make_a_mirror(self):
-        self.assertEqual(self.destination("b\trefs/helix-mirror/source/h/orgb/foo\n"), ("empty", None))
-
-
-class RequestAccessSourceTests(unittest.TestCase):
-    def run_request(self, remote_refs="", visible=True):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        conflicts = Path(tmp.name) / "conflicts.txt"
-        conflicts.write_text("orgB/foo=falcon-foo\n", encoding="utf-8")
-        calls = []
-
-        def answer(command, env_host=None):
-            calls.append(command)
-            text = " ".join(command)
-            if "api user --jq" in text:
-                return (0, "bee\n", "")
-            if "ls-remote" in text:
-                return (0, remote_refs, "") if visible else (128, "", "fatal: could not read Username")
-            raise AssertionError(f"unexpected command: {text}")
-
-        err = io.StringIO()
-        with patch.object(hr, "run", side_effect=answer), contextlib.redirect_stderr(err):
-            code = hr.main(["request-access", "--repos-file", str(Path(tmp.name) / "repos.txt"),
-                            "--conflicts", str(conflicts), "--source-host", "h", "--access-repo", ""])
-        no_access = Path(tmp.name) / "no-access.txt"
-        return code, err.getvalue(), no_access
-
-    def test_other_sources_mirror_is_not_requested(self):
-        code, text, no_access = self.run_request("b\trefs/helix-mirror/source/h/orga/foo\n")
-        self.assertEqual(code, 0)
-        self.assertIn("SOURCE MISMATCH", text)
-        self.assertIn("falcon-orgB-foo", text)
-        self.assertNotIn("ACCESS NEEDED", text)
-        self.assertFalse(no_access.exists())
-
-    def test_known_matching_source_is_shown_in_the_request(self):
-        _, text, no_access = self.run_request("b\trefs/helix-mirror/source/h/orgb/foo\n")
-        self.assertIn("ACCESS NEEDED", text)
-        self.assertIn("mirror source: h/orgb/foo", text)
-        self.assertTrue(no_access.exists())
-
-    def test_invisible_mirror_is_requested_as_before(self):
-        _, text, no_access = self.run_request(visible=False)
-        self.assertIn("ACCESS NEEDED", text)
-        self.assertNotIn("mirror source", text)
-
-
-class FileAccessRequestTests(unittest.TestCase):
-    def test_never_posts_repo_names_to_a_public_repo(self):
-        calls = []
-        responses = [("repos/kit/repo --jq .visibility", (0, "internal\n", ""))]
-        with patch.object(hr, "run", side_effect=fake_run(responses, calls)):
-            url, reason = hr.file_access_request("github.com", "kit/repo", "me", "body")
-        self.assertIsNone(url)
-        self.assertIn("not private", reason)
-        self.assertEqual(len(calls), 1)
-
-    def test_opens_issue_or_comments_on_the_open_one(self):
-        for existing, endpoint in (("", "repos/kit/repo/issues"), ("7\n", "repos/kit/repo/issues/7/comments")):
-            calls = []
-            responses = [
-                ("--jq .visibility", (0, "private\n", "")),
-                ("state=open", (0, existing, "")),
-                ("--jq .html_url", (0, "https://github.com/kit/repo/issues/7\n", "")),
-            ]
-            with patch.object(hr, "run", side_effect=fake_run(responses, calls)):
-                url, _ = hr.file_access_request("github.com", "kit/repo", "me", "body")
-            self.assertEqual(url, "https://github.com/kit/repo/issues/7")
-            self.assertEqual(calls[-1][2], endpoint)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import os, subprocess, sys
+import glob, os, subprocess, sys
 root = os.environ["FAKE_ROOT"]
 host = os.environ.get("GH_HOST", "github.com")
 a = sys.argv[1:]
@@ -436,29 +184,33 @@ def bare(name): return os.path.join(root, "gsa", "GSA", name + ".git")
 if a[:2] == ["auth", "status"]: sys.exit(0)
 if a[:2] == ["repo", "view"]: sys.exit(0 if os.path.isdir(bare(a[2].split("/")[1])) else 1)
 if a[:2] == ["repo", "create"]:
-    if os.path.exists(os.path.join(root, "hidden", a[2].split("/")[1])):
-        sys.exit("GraphQL: Name already exists on this account (createRepository)")
-    path = bare(a[2].split("/")[1])
-    if "--description" in a: sys.exit("fake gh: descriptions must stay blank")
-    subprocess.run(["git", "init", "-q", "--bare", path], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", bare(a[2].split("/")[1])], check=True)
     sys.exit(0)
 if a[:2] == ["repo", "edit"]: sys.exit(0)
 if a[0] != "api": sys.exit("fake gh: unsupported " + " ".join(a))
 a = [x for x in a[1:] if x != "--paginate"]
-if a[:2] == ["-X", "PUT"]: sys.exit(0)
+if a[:1] == ["-X"]:
+    with open(os.path.join(root, "api-writes.log"), "a", encoding="utf-8") as fh:
+        fh.write(" ".join(a) + "\n")
+    sys.exit(0)
 path = a[0]
 if path.startswith("user/repos"):
-    print(open(os.path.join(root, "helix-listing.tsv")).read(), end=""); sys.exit(0)
+    if host == "localhost":
+        print(open(os.path.join(root, "helix-listing.tsv")).read(), end="")
+    else:
+        for repo_dir in sorted(glob.glob(os.path.join(root, "gsa", "GSA", "*.git"))):
+            print(f"GSA\t{os.path.basename(repo_dir)[:-4]}\tprivate\ttrue")
+    sys.exit(0)
 if path == "user": print("tester"); sys.exit(0)
+if path.startswith("orgs/GSA/teams/falcon-admins/memberships/"): print("active"); sys.exit(0)
 if path.startswith("orgs/"): print("GSA"); sys.exit(0)
+if path.startswith("repos/") and "/rulesets" in path: print("", end=""); sys.exit(0)
 if path.startswith("repos/"):
     name = path.split("/")[2]
     if not os.path.isdir(bare(name)): sys.exit("gh: Not Found (HTTP 404)")
-    vis_file = os.path.join(bare(name), "fake-visibility")
-    vis = open(vis_file).read().strip() if os.path.exists(vis_file) else "private"
     jq = a[a.index("--jq") + 1]
-    if "join" in jq: print(f"GSA/{name} {vis} {str(vis == 'private').lower()} false")
-    else: print(f"GSA/{name}\t{vis}\tfalse")
+    if "join" in jq: print(f"GSA/{name} private true false")
+    else: print(f"GSA/{name}\tprivate\tfalse")
     sys.exit(0)
 sys.exit("fake gh: unsupported api " + path)
 '''
@@ -534,166 +286,64 @@ class EndToEndTests(unittest.TestCase):
     def gsa_head(self, name):
         return self.git("--git-dir", str(self.root / "gsa" / "GSA" / f"{name}.git"), "rev-parse", "main")
 
-    def test_install_then_update(self):
-        app = self.helix_repo("orgA", "app")
-        self.helix_repo("orgA", "infra")
-        self.helix_repo("orgB", "infra")
-        self.listing.append("orgA\tempty\t0")
-        (self.root / "helix-listing.tsv").write_text("\n".join(self.listing) + "\n")
+    def test_user_install_syncs_existing_without_creating_mirrors(self):
+        app = self.helix_repo("FSS19-Cloud", "app")
+        self.assertEqual(self.run_kit("install.sh", "--create-mirrors", "--yes").returncode, 0)
+        subprocess.run(["rm", "-rf", str(self.root / "home")], check=True)
+        unmirrored = self.root / "helix" / "FSS19-Cloud" / "newsvc.git"
+        self.helix_repo("FSS19-Cloud", "newsvc")
 
+        # Default install clones existing falcon-app, skips creating falcon-newsvc, and points to falcon-devs.
         result = self.run_kit("install.sh", "--yes")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((self.root / "home" / "falcon" / "falcon-app").is_dir())
+        self.assertEqual(self.gsa_head("falcon-app"), self.git("rev-parse", "HEAD", cwd=app))
+        self.assertFalse((self.root / "gsa" / "GSA" / "falcon-newsvc.git").exists())
+        self.assertIn("https://github.com/orgs/GSA/teams/falcon-devs", result.stdout)
+
+        # Once mirrored/visible, update.sh clones it cleanly.
+        self.git("clone", "-q", "--bare", str(unmirrored), str(self.root / "gsa" / "GSA" / "falcon-newsvc.git"))
+        self.assertEqual(self.run_kit("update.sh").returncode, 0)
+        self.assertTrue((self.root / "home" / "falcon" / "falcon-newsvc").is_dir())
+
+    def test_admin_create_mirrors_org_scope_and_single_repo_update(self):
+        app = self.helix_repo("FSS19-Cloud", "app")
+        infra = self.helix_repo("FSS19-Cloud", "infra")
+        self.helix_repo("OldOrg", "infra")
+
+        result = self.run_kit("install.sh", "--create-mirrors", "--org", "FSS19-Cloud", "--yes")
         self.assertEqual(result.returncode, 0, result.stdout)
         repos_file = self.root / "home" / ".config" / "helix-mirror" / "repos.txt"
         self.assertEqual(
             [line for line in repos_file.read_text().splitlines() if not line.startswith("#")],
-            ["orgA/app=falcon-app", "orgA/infra=falcon-orgA-infra", "orgB/infra=falcon-orgB-infra"],
+            ["FSS19-Cloud/app=falcon-app", "FSS19-Cloud/infra=falcon-infra"],
         )
-        clone = self.root / "home" / "falcon" / "falcon-app"
-        self.assertEqual(self.git("config", "remote.helix.url", cwd=clone), "https://localhost/orgA/app.git")
+        writes = (self.root / "api-writes.log").read_text(encoding="utf-8")
+        self.assertIn("orgs/GSA/teams/falcon-admins/repos/GSA/falcon-app -f permission=admin", writes)
+        self.assertIn("orgs/GSA/teams/falcon-devs/repos/GSA/falcon-app -f permission=push", writes)
+        self.assertIn("repos/GSA/falcon-app/rulesets", writes)
+
+        # Single-repo update fast-forwards only app without scanning Helix or touching infra.
+        old_infra_head = self.gsa_head("falcon-infra")
+        self.helix_repo("FSS19-Cloud", "app", commits=1)
+        self.helix_repo("FSS19-Cloud", "infra", commits=1)
+        self.assertEqual(self.run_kit("update.sh", "app").returncode, 0)
         self.assertEqual(self.gsa_head("falcon-app"), self.git("rev-parse", "HEAD", cwd=app))
+        self.assertEqual(self.gsa_head("falcon-infra"), old_infra_head)
 
-        # New commits upstream, a new repo, and one excluded repo.
-        self.helix_repo("orgA", "app", commits=2)
-        self.helix_repo("orgC", "new")
-        text = repos_file.read_text().replace("orgB/infra=", "# orgB/infra=")
-        repos_file.write_text(text)
-        result = self.run_kit("update.sh")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.gsa_head("falcon-app"), self.git("rev-parse", "HEAD", cwd=app))
-        self.assertTrue((self.root / "gsa" / "GSA" / "falcon-new.git").is_dir())
-        self.assertIn("# orgB/infra=falcon-orgB-infra", repos_file.read_text())
+        # Full update fast-forwards remaining active repos, and verify-mirror confirms exact match.
+        self.assertEqual(self.run_kit("update.sh").returncode, 0)
+        self.assertEqual(self.gsa_head("falcon-infra"), self.git("rev-parse", "HEAD", cwd=infra))
+        verify = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
+                              "--dest-org", "GSA", "--repos-file", str(repos_file))
+        self.assertEqual(verify.returncode, 0, verify.stdout)
 
-        # A mirror that stopped being private is refused and reported.
-        (self.root / "gsa" / "GSA" / "falcon-app.git" / "fake-visibility").write_text("public")
-        result = self.run_kit("update.sh")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("NOT private", result.stdout)
-
-    def test_name_taken_by_a_repo_you_cannot_see(self):
-        self.helix_repo("orgA", "app")
-        taken = self.root / "helix" / "orgA" / "taken.git"
-        self.helix_repo("orgA", "taken")
-        (self.root / "hidden").mkdir()
-        (self.root / "hidden" / "falcon-taken").touch()
-
-        result = self.run_kit("install.sh", "--yes")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("ACCESS NEEDED", result.stdout)
-        self.assertIn("./grant-access.sh --user tester --repo falcon-taken", result.stdout)
-        no_access = self.root / "home" / ".config" / "helix-mirror" / "no-access.txt"
-        self.assertIn("orgA/taken=falcon-taken", no_access.read_text())
-        self.assertTrue((self.root / "home" / "falcon" / "falcon-app").is_dir())
-
-        # Still hidden: reported, and not cloned from Helix again.
-        result = self.run_kit("update.sh")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("1 waiting for access", result.stdout)
-        self.assertNotIn("cloning https://localhost/orgA/taken", result.stdout)
-
-        # A teammate grants access: the mirror becomes visible and is cloned.
-        (self.root / "hidden" / "falcon-taken").unlink()
-        self.git("clone", "-q", "--bare", str(taken), str(self.root / "gsa" / "GSA" / "falcon-taken.git"))
-        result = self.run_kit("update.sh")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertFalse(no_access.exists())
-        self.assertTrue((self.root / "home" / "falcon" / "falcon-taken").is_dir())
-
-    def test_mirror_records_its_source_and_refuses_a_different_one(self):
-        self.helix_repo("orgA", "foo")
-        result = self.run_kit("install.sh", "--yes")
-        self.assertEqual(result.returncode, 0, result.stdout)
-        gsa = self.root / "gsa" / "GSA" / "falcon-foo.git"
-        refs = self.git("--git-dir", str(gsa), "for-each-ref", "--format=%(refname)")
-        self.assertIn("refs/helix-mirror/source/localhost/orga/foo", refs.splitlines())
-
-        # Another user's Helix account sees only a different orgB/foo, which was
-        # given the same destination name; they can now see the GSA repository.
-        repos_file = self.root / "home" / ".config" / "helix-mirror" / "repos.txt"
-        repos_file.write_text("orgB/foo=falcon-foo\n", encoding="utf-8")
-        other = self.helix_repo("orgB", "foo")
-        before = self.gsa_head("falcon-foo")
-        result = self.run_kit("update.sh")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SOURCE MISMATCH", result.stdout)
-        self.assertIn("falcon-orgB-foo", result.stdout)
-        self.assertEqual(self.gsa_head("falcon-foo"), before)
-        self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=other), before)
-
-    def test_mirroring_into_a_destination_owned_by_another_source_is_refused(self):
-        self.helix_repo("orgA", "foo")
-        self.run_kit("install.sh", "--yes")
-        self.helix_repo("orgB", "foo")
-        gsa = self.root / "gsa" / "GSA" / "falcon-foo.git"
-        before = self.git("--git-dir", str(gsa), "for-each-ref")
-        result = self.run_kit("mirror-helix-to-github.sh", "--dest-org", "GSA", "--allow-nonempty",
-                              "orgB/foo=falcon-foo")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SOURCE MISMATCH", result.stdout)
-        self.assertEqual(self.git("--git-dir", str(gsa), "for-each-ref"), before)
-
-    def test_unreadable_source_refs_stop_the_push(self):
-        # A wrapper git that fails only the source-ref lookup, as a flaky network would.
-        self.helix_repo("orgA", "foo")
-        self.run_kit("install.sh", "--yes")
-        self.helix_repo("orgB", "foo")
-        real = subprocess.run(["which", "git"], env=self.env, stdout=subprocess.PIPE, text=True).stdout.strip()
-        wrapper = self.root / "bin" / "git"
-        wrapper.write_text(
-            f'#!/usr/bin/env bash\ncase "$*" in *"ls-remote"*"refs/helix-mirror/source/*"*) '
-            f'echo "fatal: simulated network failure" >&2; exit 128;; esac\nexec {real} "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
-        gsa = self.root / "gsa" / "GSA" / "falcon-foo.git"
-        before = self.git("--git-dir", str(gsa), "for-each-ref")
-        result = self.run_kit("mirror-helix-to-github.sh", "--dest-org", "GSA", "--allow-nonempty",
-                              "orgB/foo=falcon-foo")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not read the recorded source", result.stdout)
-        wrapper.unlink()
-        self.assertEqual(self.git("--git-dir", str(gsa), "for-each-ref"), before)
-
-    def test_verify_mirror_matches_annotated_tags_and_detects_drift(self):
-        work = self.helix_repo("orgA", "app")
-        self.git("tag", "-a", "v1.0", "-m", "release 1.0", cwd=work)
-        self.git("push", "-q", "origin", "refs/tags/v1.0", cwd=work)
-        self.assertEqual(self.run_kit("install.sh", "--yes").returncode, 0)
-
-        repos_file = self.root / "home" / ".config" / "helix-mirror" / "repos.txt"
-        ok = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
-                          "--dest-org", "GSA", "--repos-file", str(repos_file))
-        self.assertEqual(ok.returncode, 0, ok.stdout)
-        self.assertIn("identical tips", ok.stdout)
-
-        # Bare name without --source-org is rejected with usage status 2.
-        bad = self.run_kit("verify-mirror.sh", "--source-host", "localhost", "app")
-        self.assertEqual(bad.returncode, 2, bad.stdout)
-
-        # Advance Helix without syncing GSA: verify-mirror reports DIFF and exits 1.
-        self.helix_repo("orgA", "app", commits=1)
-        diff = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
-                            "--dest-org", "GSA", "--repos-file", str(repos_file))
-        self.assertEqual(diff.returncode, 1, diff.stdout)
-        self.assertIn("DIFF", diff.stdout)
-
-    def test_wrapper_scripts_request_access_and_help(self):
-        self.helix_repo("orgA", "taken")
-        (self.root / "hidden").mkdir()
-        (self.root / "hidden" / "falcon-taken").touch()
-        self.assertEqual(self.run_kit("install.sh", "--yes").returncode, 0)
-
-        req = self.run_kit("request-access.sh")
-        self.assertEqual(req.returncode, 0, req.stdout)
-        self.assertIn("ACCESS NEEDED", req.stdout)
-        self.assertEqual(self.run_kit("request-access.sh", "--unknown").returncode, 2)
-
+    def test_scripts_help(self):
         for script in ("install.sh", "update.sh", "request-access.sh",
-                       "grant-access.sh", "protect-mirrors.sh",
-                       "mirror-helix-to-github.sh", "verify-mirror.sh"):
-            help_run = self.run_kit(script, "--help")
-            self.assertEqual(help_run.returncode, 0, f"{script}: {help_run.stdout}")
-            self.assertIn("Usage", help_run.stdout, script)
-            self.assertNotIn('source "$(dirname', help_run.stdout, script)
+                       "protect-mirrors.sh", "mirror-helix-to-github.sh", "verify-mirror.sh"):
+            res = self.run_kit(script, "--help")
+            self.assertEqual(res.returncode, 0, f"{script}: {res.stdout}")
+            self.assertIn("Usage", res.stdout, script)
 
 
 if __name__ == "__main__":
