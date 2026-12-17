@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# For repository admins: make the default branch of the github.com/GSA/falcon-*
+# For repository admins: guard every branch of the github.com/GSA/falcon-*
 # mirrors you name with --repo (or, with --all, every mirror in your repos file
-# that you administer) read-only. Changes land on Helix and reach GitHub only
-# through the sync; nobody merges or pushes to the mirror's default branch.
-# Repository admins bypass the rule so `pull` and `land` still fast-forward it.
+# that you administer) against PR merges. Changes land on Helix and reach GitHub
+# only through the sync, so a PR must not be merged on GitHub. Everyone who can
+# push bypasses the rule, so any teammate's `pull`/`land` still fast-forwards;
+# a PR merge needs a deliberate bypass (`gh pr merge --admin`, or the web box).
 # Safe to re-run: a matching rule is left alone, a changed one is reset.
 #
 # Usage: ./protect-mirrors.sh (--repo NAME ... | --all) [--yes]

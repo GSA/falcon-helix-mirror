@@ -262,7 +262,7 @@ class ProtectTests(unittest.TestCase):
     LISTING = "GSA\tfalcon-app\tprivate\ttrue\nGSA\tfalcon-readonly\tprivate\tfalse\n"
 
     def protect(self, *argv, existing=None, write=(0, "{}", "")):
-        """existing: repo -> ruleset dict already named helix-mirror-read-only."""
+        """existing: repo -> ruleset dict already named helix-mirror-merge-guard (or legacy)."""
         existing = existing or {}
         calls, bodies = [], []
 
@@ -286,15 +286,16 @@ class ProtectTests(unittest.TestCase):
         writes = [(c[c.index("-X") + 1], c[c.index("-X") + 2]) for c in calls if "-X" in c]
         return code, writes, bodies
 
-    def test_creates_read_only_default_branch_rule_with_admin_bypass(self):
+    def test_creates_default_branch_rule_that_every_pusher_bypasses(self):
         code, writes, bodies = self.protect("--repo", "falcon-app", "--repo", "falcon-readonly")
         self.assertEqual(code, 0)
         self.assertEqual(writes, [("POST", "repos/GSA/falcon-app/rulesets")])
         body = bodies[0]
-        self.assertEqual(body["conditions"]["ref_name"]["include"], ["~DEFAULT_BRANCH"])
+        self.assertEqual(body["conditions"]["ref_name"]["include"], ["~ALL"])
         self.assertEqual({r["type"] for r in body["rules"]}, {"update", "deletion", "non_fast_forward"})
         self.assertEqual(body["bypass_actors"],
-                         [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}])
+                         [{"actor_id": role, "actor_type": "RepositoryRole", "bypass_mode": "always"}
+                          for role in (2, 4, 5)])
 
     def test_matching_rule_is_left_alone_and_drift_is_reset(self):
         current = dict(hr.desired_ruleset(), id=7, source_type="Repository",
@@ -304,6 +305,10 @@ class ProtectTests(unittest.TestCase):
         drifted = dict(current, enforcement="disabled")
         code, writes, _ = self.protect("--repo", "falcon-app", existing={"falcon-app": drifted})
         self.assertEqual((code, writes), (0, [("PUT", "repos/GSA/falcon-app/rulesets/7")]))
+        legacy = dict(current, name="helix-mirror-read-only")
+        _, writes, bodies = self.protect("--repo", "falcon-app", existing={"falcon-app": legacy})
+        self.assertEqual(writes, [("PUT", "repos/GSA/falcon-app/rulesets/7")])
+        self.assertEqual(bodies[0]["name"], "helix-mirror-merge-guard")
 
     def test_write_failure_is_reported(self):
         code, _, _ = self.protect("--repo", "falcon-app", write=(1, "", "gh: Forbidden (HTTP 403)"))

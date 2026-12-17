@@ -81,7 +81,7 @@ run_mirror() {
             status=1; grep UNSAFE "$tmp/plan.log" >&2 || true; }
 
     if [ -s "$tmp/mirrored.txt" ]; then
-        say "Keeping default branches of mirrors you administer read-only"
+        say "Guarding mirrors you administer against PR merges on GitHub"
         python3 "$KIT_DIR/helix_repos.py" protect --repos-file "$REPOS_FILE" --all --yes || status=1
     fi
 

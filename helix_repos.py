@@ -18,10 +18,12 @@ Commands
               that you administer. The user must be a member of the destination org
               unless --allow-outside-collaborator is given; existing access is never
               lowered.
-    protect   (repository admins) make the default branch of the --repo mirrors you
-              name, or --all the mirrors in your repos file that you administer,
-              read-only on github.com with a repository ruleset. Repository admins
-              bypass it, so the Helix sync can still fast-forward it. Idempotent.
+    protect   (repository admins) guard every branch of the --repo mirrors you name,
+              or --all the mirrors in your repos file that you administer, against
+              PR merges on github.com with a repository ruleset. Anyone who can push
+              (write, maintain, admin) bypasses it, so every teammate's Helix sync and
+              branch pushes still work; a PR merge needs a deliberate bypass
+              (`gh pr merge --admin` or the web "bypass rules" box). Idempotent.
 
 Repos file format (one per line, written by `discover`):
     source-org/repo=falcon-repo     mirrored
@@ -52,9 +54,11 @@ PERMISSIONS = ("pull", "triage", "push", "maintain", "admin")
 ROLE_RANK = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "admin": 4}
 PERMISSION_RANK = {"pull": 0, "triage": 1, "push": 2, "maintain": 3, "admin": 4}
 SOURCE_REF_PREFIX = "refs/helix-mirror/source/"
-DEFAULT_ACCESS_REPO = "biggestbinary/helix-mirror"
-READ_ONLY_RULESET = "helix-mirror-read-only"
-ADMIN_ROLE_ID = 5  # GitHub's built-in "Repository admin" role, as a ruleset bypass actor
+DEFAULT_ACCESS_REPO = "GSA/falcon-helix-mirror"
+MERGE_GUARD_RULESET = "helix-mirror-merge-guard"
+LEGACY_RULESET_NAMES = ("helix-mirror-read-only",)
+# GitHub's built-in repository role ids for ruleset bypass actors: maintain, write, admin.
+PUSH_ROLE_IDS = (2, 4, 5)
 
 SPEC_RE = re.compile(rf"^\s*(#\s*)?({NAME})/({NAME})={NAME}\s*$")
 FILE_HEADER = """\
@@ -546,14 +550,20 @@ def cmd_grant(args):
 
 
 def desired_ruleset():
-    """Default branch is read-only on GitHub; only repository admins (the Helix sync) may move it."""
+    """Block accidental PR merges on github.com; Helix is the only source of truth for every branch.
+
+    Teammates are trusted, so every role that can push bypasses the rule: their
+    sync can still fast-forward from Helix, but merging a PR on github.com needs
+    an explicit bypass instead of a plain click.
+    """
     return {
-        "name": READ_ONLY_RULESET,
+        "name": MERGE_GUARD_RULESET,
         "target": "branch",
         "enforcement": "active",
-        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": []}},
         "rules": [{"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
-        "bypass_actors": [{"actor_id": ADMIN_ROLE_ID, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+        "bypass_actors": [{"actor_id": role, "actor_type": "RepositoryRole", "bypass_mode": "always"}
+                          for role in PUSH_ROLE_IDS],
     }
 
 
@@ -563,7 +573,8 @@ def ruleset_matches(current, wanted):
                       for b in rs.get("bypass_actors") or [])
     want_ref = wanted["conditions"]["ref_name"]
     have_ref = (current.get("conditions") or {}).get("ref_name") or {}
-    return (current.get("target") == wanted["target"]
+    return (current.get("name") == wanted["name"]
+            and current.get("target") == wanted["target"]
             and current.get("enforcement") == wanted["enforcement"]
             and sorted(have_ref.get("include") or []) == sorted(want_ref["include"])
             and sorted(have_ref.get("exclude") or []) == sorted(want_ref["exclude"])
@@ -577,9 +588,10 @@ def apply_read_only_ruleset(dest_host, dest_org, repo):
     def problem_of(err):
         return err.splitlines()[-1] if err else "request failed"
 
+    names = ", ".join(json.dumps(n) for n in (MERGE_GUARD_RULESET, *LEGACY_RULESET_NAMES))
     code, out, err = run(
         ["gh", "api", f"repos/{dest_org}/{repo}/rulesets?includes_parents=false",
-         "--jq", f'.[] | select(.name == "{READ_ONLY_RULESET}") | .id'],
+         "--jq", f'.[] | select(.name | IN({names})) | .id'],
         env_host=dest_host,
     )
     if code != 0:
@@ -623,7 +635,7 @@ def cmd_protect(args):
             log(f"  {args.dest_org}/{name}")
         if not sys.stdin.isatty():
             raise SystemExit("ERROR: add --yes to protect without a prompt")
-        answer = input(f"Make the default branch read-only (admins bypass) on these {len(repos)} repositories? [y/N] ")
+        answer = input(f"Block PR merges on all branches (pushers bypass) on these {len(repos)} repositories? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             log("Stopped. Nothing was changed.")
             return 1
@@ -638,7 +650,7 @@ def cmd_protect(args):
             counts[result] += 1
             if result != "already":
                 log(f"  {result:<7} {args.dest_org}/{name}")
-    log(f"{counts['created']} created, {counts['updated']} updated, {counts['already']} already read-only, "
+    log(f"{counts['created']} created, {counts['updated']} updated, {counts['already']} already guarded, "
         f"{failed} failed")
     return 1 if failed else 0
 
