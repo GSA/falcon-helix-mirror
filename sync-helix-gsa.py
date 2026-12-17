@@ -39,6 +39,7 @@ Exit status: 0 clean, 1 something needs a human, 2 usage or environment error.
 """
 
 import argparse
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -47,6 +48,16 @@ import re
 import subprocess
 import sys
 import time
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from helix_repos import (  # noqa: E402
+    SOURCE_REF_PREFIX,
+    parse_recorded_sources,
+    source_id as format_source_id,
+)
 
 
 # Branch comparison outcomes.
@@ -73,10 +84,6 @@ PREFLIGHT_TIMEOUT = 30
 # cannot rewrite or shadow tags an existing working clone already has.
 HELIX_TAG_NS = "refs/helix-tags"
 
-# mirror-helix-to-github.sh records which Helix repository a mirror was made
-# from in this namespace (one ref per source: <host>/<owner>/<repo>, lowercase).
-SOURCE_REF_PREFIX = "refs/helix-mirror/source/"
-
 DEFAULT_REPOS_FILE = "~/.config/helix-mirror/repos.txt"
 PR_SYNC_POLL_DELAYS = (0.0, 0.5, 1.0, 2.0, 3.0)
 
@@ -96,6 +103,14 @@ def log(message):
 def die(message, code=2):
     print(f"ERROR: {message}", file=sys.stderr, flush=True)
     raise SystemExit(code)
+
+
+def _last_line(output, default=""):
+    return output.splitlines()[-1] if output else default
+
+
+def _tail_lines(output, count=6):
+    return "\n".join(output.splitlines()[-count:])
 
 
 def git(args, cwd=None, check=True, quiet_env=True, timeout=None):
@@ -244,6 +259,24 @@ class Repo:
             )
         self.gsa_url = f"https://{config.dest_host}/{config.dest_org}/{dest_name}.git"
 
+    @property
+    def helix_slug(self):
+        return f"{self.src_org}/{self.src_repo}"
+
+    @property
+    def gsa_slug(self):
+        return f"{self.config.dest_org}/{self.dest_name}"
+
+    def helix_prs(self):
+        return RemotePrClient(
+            self.config.source_host, self.helix_slug, HELIX_PR_FIELDS, self.path
+        )
+
+    def gsa_prs(self):
+        return RemotePrClient(
+            self.config.dest_host, self.gsa_slug, GSA_PR_FIELDS, self.path
+        )
+
     # -- setup ---------------------------------------------------------
 
     def is_clone(self):
@@ -258,12 +291,13 @@ class Repo:
         code, out = git(["ls-remote", "--get-url", url], cwd=self.path, check=False)
         return out if code == 0 and out else url
 
-    def ensure(self, dry_run=False):
-        """Clone if missing, then make sure both remotes point where we expect.
+    def _remote_matches(self, current_url, expected_url):
+        return self.normalize_url(current_url) in (
+            self.normalize_url(expected_url),
+            expected_url,
+        )
 
-        Returns a list of human-readable problems; empty means ready.
-        """
-        problems = []
+    def _ensure_clone_exists(self, dry_run):
         if not self.path.exists():
             if dry_run:
                 log(f"    would clone {self.gsa_url}")
@@ -274,22 +308,23 @@ class Repo:
                 ["clone", "--origin", "origin", self.gsa_url, str(self.path)], check=False
             )
             if code != 0:
-                return [f"clone failed: {out.splitlines()[-1] if out else code}"]
+                return [f"clone failed: {_last_line(out, code)}"]
         elif not self.is_clone():
             return [f"{self.path} exists and is not a git repository"]
+        return []
 
+    def _verify_origin_remote(self):
         existing_origin = self.remote_url("origin")
         if existing_origin is None:
-            problems.append("no 'origin' remote; refusing to guess")
-        elif self.normalize_url(existing_origin) not in (
-            self.normalize_url(self.gsa_url),
-            self.gsa_url,
-        ):
-            problems.append(
+            return ["no 'origin' remote; refusing to guess"]
+        if not self._remote_matches(existing_origin, self.gsa_url):
+            return [
                 f"origin is {existing_origin}, expected {self.gsa_url}; "
                 "refusing to repoint an unrelated clone"
-            )
+            ]
+        return []
 
+    def _ensure_helix_remote(self, dry_run):
         existing_helix = self.remote_url("helix")
         if existing_helix is None:
             if dry_run:
@@ -297,21 +332,49 @@ class Repo:
             else:
                 git(["remote", "add", "helix", self.helix_url], cwd=self.path)
                 log(f"    added remote helix -> {self.helix_url}")
-        elif self.normalize_url(existing_helix) not in (
-            self.normalize_url(self.helix_url),
-            self.helix_url,
-        ):
-            problems.append(
+            return []
+        if not self._remote_matches(existing_helix, self.helix_url):
+            return [
                 f"remote 'helix' is {existing_helix}, expected {self.helix_url}; "
                 "fix it by hand so no history is sent to the wrong host"
-            )
+            ]
+        return []
 
+    def ensure(self, dry_run=False):
+        """Clone if missing, then make sure both remotes point where we expect.
+
+        Returns a list of human-readable problems; empty means ready.
+        """
+        clone_problems = self._ensure_clone_exists(dry_run)
+        if clone_problems:
+            return clone_problems
+        problems = self._verify_origin_remote() + self._ensure_helix_remote(dry_run)
         if not dry_run and not problems:
             self.configure_helix_refspecs()
         return problems
 
     def source_id(self):
-        return f"{self.config.source_host}/{self.src_org}/{self.src_repo}".lower()
+        return format_source_id(self.config.source_host, self.src_org, self.src_repo)
+
+    def _verify_shared_history(self):
+        """Fallback for older mirrors without a recorded source ref."""
+        helix_roots = self.root_commits("refs/remotes/helix")
+        gsa_roots = self.root_commits("refs/remotes/origin")
+        if not gsa_roots:
+            return []  # nothing on GSA yet; nothing can be mixed
+        if not helix_roots:
+            return [
+                "no Helix refs locally, so the mirror's source cannot be verified; nothing was "
+                "synced (drop --no-fetch, or check Helix access)"
+            ]
+        if not helix_roots & gsa_roots:
+            return [
+                f"SOURCE MISMATCH: {self.helix_slug} on Helix and "
+                f"{self.gsa_slug} share no history, so the mirror "
+                "was not made from this repository; nothing was synced. Give this Helix "
+                "repository its own destination name in the repos file."
+            ]
+        return []
 
     def verify_source(self):
         """Refuse to sync a mirror that was made from a different Helix repository.
@@ -326,40 +389,15 @@ class Repo:
             cwd=self.path, check=False, timeout=PREFLIGHT_TIMEOUT,
         )
         if code != 0:
-            return [f"cannot read the recorded source of {self.gsa_url}: {out.splitlines()[-1] if out else code}"]
-        recorded = set()
-        for line in out.splitlines():
-            _, _, ref = line.partition("\t")
-            if ref.startswith(SOURCE_REF_PREFIX):
-                recorded.add(ref[len(SOURCE_REF_PREFIX):])
+            return [f"cannot read the recorded source of {self.gsa_url}: {_last_line(out, code)}"]
+        recorded = parse_recorded_sources(out)
         if recorded and self.source_id() not in recorded:
             return [
-                f"SOURCE MISMATCH: {self.config.dest_org}/{self.dest_name} is the mirror of "
+                f"SOURCE MISMATCH: {self.gsa_slug} is the mirror of "
                 f"{', '.join(sorted(recorded))}, not of {self.source_id()}; nothing was synced. "
                 "Give this Helix repository its own destination name in the repos file."
             ]
-        if recorded:
-            return []
-        # An older mirror records no source, so prove the two sides share
-        # history: some root commit must be common to the branches of both,
-        # whatever their default branches are called. Missing refs are not a pass.
-        helix_roots = self.root_commits("refs/remotes/helix")
-        gsa_roots = self.root_commits("refs/remotes/origin")
-        if not gsa_roots:
-            return []  # nothing on GSA yet; nothing can be mixed
-        if not helix_roots:
-            return [
-                "no Helix refs locally, so the mirror's source cannot be verified; nothing was "
-                "synced (drop --no-fetch, or check Helix access)"
-            ]
-        if not helix_roots & gsa_roots:
-            return [
-                f"SOURCE MISMATCH: {self.src_org}/{self.src_repo} on Helix and "
-                f"{self.config.dest_org}/{self.dest_name} share no history, so the mirror "
-                "was not made from this repository; nothing was synced. Give this Helix "
-                "repository its own destination name in the repos file."
-            ]
-        return []
+        return [] if recorded else self._verify_shared_history()
 
     def root_commits(self, prefix):
         _, out = git(
@@ -403,8 +441,7 @@ class Repo:
             ["fetch", "--prune", "--quiet", remote], cwd=self.path, check=False
         )
         if code != 0:
-            tail = out.splitlines()[-1] if out else f"exit {code}"
-            return f"fetch {remote} failed: {tail}"
+            return f"fetch {remote} failed: {_last_line(out, f'exit {code}')}"
         return None
 
     def refs(self, prefix):
@@ -509,8 +546,7 @@ class Repo:
             refspecs = [spec for _, spec in batch]
             code, out = git(["push", "origin", *refspecs], cwd=self.path, check=False)
             if code != 0:
-                tail = "\n".join(out.splitlines()[-6:])
-                return pushed, f"push to origin failed after {len(pushed)}: {tail}"
+                return pushed, f"push to origin failed after {len(pushed)}: {_tail_lines(out)}"
             pushed.extend(names)
             log(f"    pushed {len(pushed)}/{len(specs)} branch(es)")
         return pushed, None
@@ -526,8 +562,7 @@ class Repo:
         for batch in chunked(specs, PUSH_BATCH):
             code, out = git(["push", "origin", *batch], cwd=self.path, check=False)
             if code != 0:
-                tail = "\n".join(out.splitlines()[-6:])
-                return [], f"tag push failed: {tail}"
+                return [], f"tag push failed: {_tail_lines(out)}"
         log(f"    pushed {len(new)} new tag(s)")
         return new, None
 
@@ -567,8 +602,7 @@ class Repo:
             check=False,
         )
         if code != 0:
-            tail = "\n".join(out.splitlines()[-6:])
-            return f"push of {branch} to {remote} failed: {tail}"
+            return f"push of {branch} to {remote} failed: {_tail_lines(out)}"
         log(f"    pushed {commit_oid[:12]} -> {remote}:{branch}")
         return None
 
@@ -590,21 +624,60 @@ class Repo:
             check=False,
         )
         if code != 0:
-            tail = "\n".join(out.splitlines()[-6:])
-            return f"push of {branch} to {remote} failed: {tail}"
+            return f"push of {branch} to {remote} failed: {_tail_lines(out)}"
         log(f"    pushed {branch} to {remote}")
         return None
 
 
+@dataclass(frozen=True)
 class Config:
-    def __init__(self, args):
-        self.source_host = args.source_host
-        self.source_org = args.source_org
-        self.dest_host = args.dest_host
-        self.dest_org = args.dest_org
-        self.dest_prefix = args.dest_prefix
-        self.protocol = args.protocol
-        self.into = Path(args.into).expanduser()
+    source_host: str
+    source_org: str
+    dest_host: str
+    dest_org: str
+    dest_prefix: str
+    protocol: str
+    into: Path
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(
+            source_host=args.source_host,
+            source_org=args.source_org,
+            dest_host=args.dest_host,
+            dest_org=args.dest_org,
+            dest_prefix=args.dest_prefix,
+            protocol=args.protocol,
+            into=Path(args.into).expanduser(),
+        )
+
+
+@dataclass(frozen=True)
+class PullRequestDraft:
+    branch: str
+    base: str = ""
+    title: str = ""
+    body: str = ""
+    draft: bool = False
+
+
+@dataclass(frozen=True)
+class RemotePrClient:
+    host: str
+    slug: str
+    fields: str
+    cwd: Path
+
+    def view(self, number):
+        return view_pr(self.host, self.slug, number, self.fields, self.cwd)
+
+    def list_same_repo(self, branch, state):
+        return list_same_repo_prs(
+            self.host, self.slug, branch, state, self.fields, self.cwd
+        )
+
+    def poll(self, number, predicate):
+        return poll_pr(self.host, self.slug, number, self.fields, self.cwd, predicate)
 
 
 def default_repos_file():
@@ -654,18 +727,19 @@ def lock(into):
     return handle
 
 
+_STATE_FORMATTERS = {
+    IN_SYNC: lambda _r: "identical",
+    NEW_ON_HELIX: lambda _r: "only on Helix (will be created on GSA)",
+    ONLY_ON_GSA: lambda _r: "only on GSA (local/feature branch, left alone)",
+    GSA_BEHIND: lambda r: f"GSA behind by {r['gsa_behind']} (fast-forwardable)",
+    GSA_AHEAD: lambda r: f"GSA ahead by {r['gsa_ahead']} (not upstreamed to Helix)",
+}
+
+
 def describe(row):
-    state = row["state"]
-    if state == IN_SYNC:
-        return "identical"
-    if state == NEW_ON_HELIX:
-        return "only on Helix (will be created on GSA)"
-    if state == ONLY_ON_GSA:
-        return "only on GSA (local/feature branch, left alone)"
-    if state == GSA_BEHIND:
-        return f"GSA behind by {row['gsa_behind']} (fast-forwardable)"
-    if state == GSA_AHEAD:
-        return f"GSA ahead by {row['gsa_ahead']} (not upstreamed to Helix)"
+    formatter = _STATE_FORMATTERS.get(row["state"])
+    if formatter:
+        return formatter(row)
     return (
         f"DIVERGED: GSA +{row['gsa_ahead']} / Helix +{row['gsa_behind']} "
         "(needs a human)"
@@ -703,8 +777,9 @@ def report(repo, rows, tag_rows, verbose):
             log(f"      {row['tag']}: {row['state']}")
 
 
-def create_pull_request(repo, branch, base, title, body, dry_run, draft=False):
+def create_pull_request(repo, pr_draft, dry_run):
     """Open a PR on the Helix host with gh, pinned to that host."""
+    base = pr_draft.base
     if not base:
         base, error = remote_default_branch(repo, "helix")
         if error:
@@ -715,32 +790,32 @@ def create_pull_request(repo, branch, base, title, body, dry_run, draft=False):
         "pr",
         "create",
         "--repo",
-        f"{repo.src_org}/{repo.src_repo}",
+        repo.helix_slug,
         "--base",
         base,
         "--head",
-        branch,
+        pr_draft.branch,
         "--title",
-        title or branch,
+        pr_draft.title or pr_draft.branch,
         "--body",
-        body or "",
+        pr_draft.body or "",
     ]
-    if draft:
+    if pr_draft.draft:
         args.append("--draft")
     if dry_run:
-        log(f"    would open PR on {repo.config.source_host}: {branch} -> {base}")
+        log(f"    would open PR on {repo.config.source_host}: {pr_draft.branch} -> {base}")
         return None, None
     code, out = gh(args, host=repo.config.source_host, cwd=repo.path)
     if code != 0:
         return None, f"gh pr create failed: {out}"
     log(f"    {out}")
-    url = out.splitlines()[-1].strip() if out else ""
-    return url, None
+    return _last_line(out).strip(), None
 
 
 def open_pull_request(repo, branch, base, title, body, dry_run):
     """Open a PR on the Helix host with gh, pinned to that host."""
-    _, error = create_pull_request(repo, branch, base, title, body, dry_run)
+    draft = PullRequestDraft(branch=branch, base=base, title=title, body=body)
+    _, error = create_pull_request(repo, draft, dry_run)
     return error
 
 
@@ -811,6 +886,39 @@ def remote_default_branch(repo, remote):
     return None, "remote HEAD does not advertise a branch"
 
 
+_PREFLIGHT_RULES = (
+    (
+        ("could not resolve host",),
+        lambda repo: (
+            f"cannot resolve {repo.config.source_host}: the VPN is probably not "
+            "connected on this host"
+        ),
+    ),
+    (
+        ("could not read username", "terminal prompts disabled", "403", "authentication failed"),
+        lambda repo: (
+            f"{repo.config.source_host} needs credentials this host does not have. "
+            f"Run: gh auth login --hostname {repo.config.source_host} --git-protocol https"
+        ),
+    ),
+    (
+        ("not found", "404"),
+        lambda repo: f"{repo.helix_slug} not found on {repo.config.source_host}",
+    ),
+    (
+        ("timed out", "refused", "failed to connect", "unable to access"),
+        lambda repo: f"network path to {repo.config.source_host} is blocked; confirm the VPN is up",
+    ),
+    (
+        ("certificate", "ssl", "tls"),
+        lambda repo: (
+            f"TLS verification failed for {repo.config.source_host}; install the "
+            "internal CA bundle rather than disabling verification"
+        ),
+    ),
+)
+
+
 def preflight_helix(repo, timeout=PREFLIGHT_TIMEOUT):
     """One bounded reachability probe before looping, with actionable advice."""
     code, out = git(
@@ -825,29 +933,10 @@ def preflight_helix(repo, timeout=PREFLIGHT_TIMEOUT):
             "both remotes, or pass --skip-preflight once you know it works."
         )
     lowered = out.lower()
-    if "could not resolve host" in lowered:
-        return (
-            f"cannot resolve {repo.config.source_host}: the VPN is probably not "
-            "connected on this host"
-        )
-    if any(
-        hint in lowered
-        for hint in ("could not read username", "terminal prompts disabled", "403", "authentication failed")
-    ):
-        return (
-            f"{repo.config.source_host} needs credentials this host does not have. "
-            f"Run: gh auth login --hostname {repo.config.source_host} --git-protocol https"
-        )
-    if "not found" in lowered or "404" in lowered:
-        return f"{repo.src_org}/{repo.src_repo} not found on {repo.config.source_host}"
-    if any(hint in lowered for hint in ("timed out", "refused", "failed to connect", "unable to access")):
-        return f"network path to {repo.config.source_host} is blocked; confirm the VPN is up"
-    if any(hint in lowered for hint in ("certificate", "ssl", "tls")):
-        return (
-            f"TLS verification failed for {repo.config.source_host}; install the "
-            "internal CA bundle rather than disabling verification"
-        )
-    return f"cannot reach {repo.config.source_host}: {out.splitlines()[-1] if out else code}"
+    for hints, format_msg in _PREFLIGHT_RULES:
+        if any(hint in lowered for hint in hints):
+            return format_msg(repo)
+    return f"cannot reach {repo.config.source_host}: {_last_line(out, code)}"
 
 
 def run_sync(args, config, repos, do_push):
@@ -1022,9 +1111,10 @@ def run_push(args, config, repos):
         return finish(1)
     record["pushed" if not args.dry_run else "would_push"] = [args.branch]
     if args.pr:
-        url, error = create_pull_request(
-            repo, args.branch, args.base, args.title, args.body, args.dry_run
+        pr_draft = PullRequestDraft(
+            branch=args.branch, base=args.base, title=args.title, body=args.body
         )
+        url, error = create_pull_request(repo, pr_draft, args.dry_run)
         if error:
             log(f"    {error}")
             record["problems"].append(error)
@@ -1137,9 +1227,10 @@ def run_promote(args, config, repos):
 
     title = args.title if args.title is not None else (gsa_pr.get("title") or branch)
     body = args.body if args.body is not None else (gsa_pr.get("body") or "")
-    url, error = create_pull_request(
-        repo, branch, base, title, body, args.dry_run, draft=args.draft
+    pr_draft = PullRequestDraft(
+        branch=branch, base=base, title=title, body=body, draft=args.draft
     )
+    url, error = create_pull_request(repo, pr_draft, args.dry_run)
     if error:
         return fail(error)
     record["pull_request"] = "would-create" if args.dry_run else "created"
@@ -1655,7 +1746,7 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     JSON_MODE = args.json
-    config = Config(args)
+    config = Config.from_args(args)
     try:
         repos = build_repos(args, config)
     except ValueError as error:
