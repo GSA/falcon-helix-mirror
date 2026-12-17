@@ -114,6 +114,28 @@ accepted together with `--repo`). To share with an outside collaborator, add
 default permission is `pull` (read); raise it with
 `--permission pull|triage|push|maintain|admin`.
 
+## Read-only default branches (repository admins)
+
+Changes reach a mirror's default branch only from Helix. Teammates open a PR on
+the GSA mirror. The owner promotes it to Helix, where it is reviewed and merged.
+Then `land` (or `update.sh`) fast-forwards the mirror from Helix. Nobody merges
+or pushes to the mirror's default branch on github.com.
+
+`update.sh` enforces this. It adds a repository ruleset, `helix-mirror-read-only`,
+to every mirror you administer. The ruleset blocks updates, deletion and
+force-pushes on the default branch. Repository admins bypass it, so the sync can
+still fast-forward. Other branches (PR branches) are not affected. To apply it by
+hand:
+
+```bash
+./protect-mirrors.sh --repo falcon-app   # one or more repos
+./protect-mirrors.sh --all               # every mirror in your repos file that you administer
+```
+
+It is safe to re-run. A matching ruleset is left alone and a changed one is
+reset. If you are not an admin of a mirror, your `pull` cannot advance its
+default branch; ask an admin to run `update.sh`.
+
 Access is never lowered: if the person already has the requested level or more
 on a repository (or a custom role), it is reported as `already` and left alone.
 Repos you can't administer, or that are not in your repos file, are skipped and
@@ -259,6 +281,7 @@ Done. Repos file: ~/.config/helix-mirror/repos.txt   Clones: ~/falcon
 | `install.sh`, `update.sh` | The two commands above |
 | `request-access.sh` | Asks again for access to existing mirrors you can't see |
 | `grant-access.sh` | For admins: gives a github.com account access to the mirrors |
+| `protect-mirrors.sh` | For admins: makes each mirror's default branch read-only (admins bypass for the sync) |
 | `common.sh` | Shared steps behind both commands |
 | `helix_repos.py` | Finds Helix repositories, picks names, checks that destinations are safe, and handles access requests and grants |
 | `mirror-helix-to-github.sh` | Makes the first private mirror of each repository |

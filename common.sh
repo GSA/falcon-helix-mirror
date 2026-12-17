@@ -81,6 +81,11 @@ run_mirror() {
             status=1; grep UNSAFE "$tmp/plan.log" >&2 || true; }
 
     if [ -s "$tmp/mirrored.txt" ]; then
+        say "Keeping default branches of mirrors you administer read-only"
+        python3 "$KIT_DIR/helix_repos.py" protect --repos-file "$REPOS_FILE" --all --yes || status=1
+    fi
+
+    if [ -s "$tmp/mirrored.txt" ]; then
         say "Updating working clones in $INTO and fast-forwarding mirrors from Helix"
         python3 "$KIT_DIR/sync-helix-gsa.py" pull --repos-file "$tmp/mirrored.txt" \
             --dest-org "$GITHUB_DEST_ORG" --into "$INTO" || status=1

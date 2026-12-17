@@ -9,6 +9,7 @@ real scripts run without any network.
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -255,6 +256,66 @@ class GrantTests(unittest.TestCase):
         with patch.object(hr, "run", return_value=(1, "", "gh: Not Found (HTTP 404)")):
             with self.assertRaisesRegex(SystemExit, "no github.com user"):
                 hr.lookup_user("github.com", "ghost-user")
+
+
+class ProtectTests(unittest.TestCase):
+    LISTING = "GSA\tfalcon-app\tprivate\ttrue\nGSA\tfalcon-readonly\tprivate\tfalse\n"
+
+    def protect(self, *argv, existing=None, write=(0, "{}", "")):
+        """existing: repo -> ruleset dict already named helix-mirror-read-only."""
+        existing = existing or {}
+        calls, bodies = [], []
+
+        def answer(command, env_host=None):
+            calls.append(command)
+            text = " ".join(command)
+            if "user/repos" in text:
+                return (0, self.LISTING, "")
+            repo = text.split("repos/GSA/")[1].split("/")[0]
+            if "--input" in command:
+                bodies.append(json.loads(Path(command[command.index("--input") + 1]).read_text()))
+                return write
+            if "rulesets?includes_parents=false" in text:
+                return (0, "7\n" if repo in existing else "", "")
+            if text.endswith("rulesets/7"):
+                return (0, json.dumps(existing[repo]), "")
+            raise AssertionError(f"unexpected command: {text}")
+
+        with patch.object(hr, "run", side_effect=answer):
+            code = hr.main(["protect", "--yes", *argv])
+        writes = [(c[c.index("-X") + 1], c[c.index("-X") + 2]) for c in calls if "-X" in c]
+        return code, writes, bodies
+
+    def test_creates_read_only_default_branch_rule_with_admin_bypass(self):
+        code, writes, bodies = self.protect("--repo", "falcon-app", "--repo", "falcon-readonly")
+        self.assertEqual(code, 0)
+        self.assertEqual(writes, [("POST", "repos/GSA/falcon-app/rulesets")])
+        body = bodies[0]
+        self.assertEqual(body["conditions"]["ref_name"]["include"], ["~DEFAULT_BRANCH"])
+        self.assertEqual({r["type"] for r in body["rules"]}, {"update", "deletion", "non_fast_forward"})
+        self.assertEqual(body["bypass_actors"],
+                         [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}])
+
+    def test_matching_rule_is_left_alone_and_drift_is_reset(self):
+        current = dict(hr.desired_ruleset(), id=7, source_type="Repository",
+                       rules=[{"type": "non_fast_forward"}, {"type": "deletion"}, {"type": "update"}])
+        _, writes, _ = self.protect("--repo", "falcon-app", existing={"falcon-app": current})
+        self.assertEqual(writes, [])
+        drifted = dict(current, enforcement="disabled")
+        code, writes, _ = self.protect("--repo", "falcon-app", existing={"falcon-app": drifted})
+        self.assertEqual((code, writes), (0, [("PUT", "repos/GSA/falcon-app/rulesets/7")]))
+
+    def test_write_failure_is_reported(self):
+        code, _, _ = self.protect("--repo", "falcon-app", write=(1, "", "gh: Forbidden (HTTP 403)"))
+        self.assertEqual(code, 1)
+
+    def test_all_with_nothing_administered_is_not_an_error(self):
+        self.LISTING = "GSA\tfalcon-app\tprivate\tfalse\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos.txt"
+            repos.write_text("A/app=falcon-app\n", encoding="utf-8")
+            code, writes, _ = self.protect("--all", "--repos-file", str(repos))
+        self.assertEqual((code, writes), (0, []))
 
 
 class SourceIdentityTests(unittest.TestCase):

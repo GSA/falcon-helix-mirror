@@ -18,6 +18,10 @@ Commands
               that you administer. The user must be a member of the destination org
               unless --allow-outside-collaborator is given; existing access is never
               lowered.
+    protect   (repository admins) make the default branch of the --repo mirrors you
+              name, or --all the mirrors in your repos file that you administer,
+              read-only on github.com with a repository ruleset. Repository admins
+              bypass it, so the Helix sync can still fast-forward it. Idempotent.
 
 Repos file format (one per line, written by `discover`):
     source-org/repo=falcon-repo     mirrored
@@ -38,6 +42,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NAME = r"[A-Za-z0-9._-]+"
@@ -48,6 +53,9 @@ ROLE_RANK = {"none": -1, "read": 0, "triage": 1, "write": 2, "maintain": 3, "adm
 PERMISSION_RANK = {"pull": 0, "triage": 1, "push": 2, "maintain": 3, "admin": 4}
 SOURCE_REF_PREFIX = "refs/helix-mirror/source/"
 DEFAULT_ACCESS_REPO = "biggestbinary/helix-mirror"
+READ_ONLY_RULESET = "helix-mirror-read-only"
+ADMIN_ROLE_ID = 5  # GitHub's built-in "Repository admin" role, as a ruleset bypass actor
+
 SPEC_RE = re.compile(rf"^\s*(#\s*)?({NAME})/({NAME})={NAME}\s*$")
 FILE_HEADER = """\
 # Helix -> github.com/{dest_org} private mirrors, maintained by helix-mirror.
@@ -468,6 +476,24 @@ def require_org_member(dest_host, dest_org, login):
     raise SystemExit(f"ERROR: cannot verify that {login} is a member of {dest_org}: {err}")
 
 
+def select_admin_mirrors(args):
+    """Repos named by --repo, or (--all) every repos-file mirror, that the caller administers."""
+    admin = list_admin_mirrors(args.dest_host, args.dest_org, args.prefix)
+    if args.repo:
+        by_lower = {name.lower(): name for name in admin}
+        repos = []
+        for wanted in args.repo:
+            wanted = wanted.split("/")[-1]
+            if wanted.lower() in by_lower:
+                repos.append(by_lower[wanted.lower()])
+            else:
+                log(f"  skip    {args.dest_org}/{wanted}: not a private {args.prefix}* repository you administer")
+        return repos
+    ours = {dest.lower() for _, _, dest, excluded in read_specs(Path(args.repos_file).expanduser())
+            if not excluded}
+    return [name for name in admin if name.lower() in ours]
+
+
 def cmd_grant(args):
     login = args.user
     if not login:
@@ -485,20 +511,7 @@ def cmd_grant(args):
     if not args.allow_outside_collaborator:
         require_org_member(args.dest_host, args.dest_org, login)
 
-    admin = list_admin_mirrors(args.dest_host, args.dest_org, args.prefix)
-    if args.repo:
-        by_lower = {name.lower(): name for name in admin}
-        repos = []
-        for wanted in args.repo:
-            wanted = wanted.split("/")[-1]
-            if wanted.lower() in by_lower:
-                repos.append(by_lower[wanted.lower()])
-            else:
-                log(f"  skip    {args.dest_org}/{wanted}: not a private {args.prefix}* repository you administer")
-    else:
-        ours = {dest.lower() for _, _, dest, excluded in read_specs(Path(args.repos_file).expanduser())
-                if not excluded}
-        repos = [name for name in admin if name.lower() in ours]
+    repos = select_admin_mirrors(args)
     if not repos:
         log(f"Nothing to grant: you do not administer any matching private {args.dest_org} mirror.")
         log("Only a repository's admins (usually whoever mirrored it) or a GSA org owner can grant access.")
@@ -528,6 +541,104 @@ def cmd_grant(args):
     if invited:
         log(f"{login} must accept {invited} invitation(s) at https://github.com/notifications or by email.")
     log(f"{len(repos) - failed - already} granted or invited, {already} already had this access or more, "
+        f"{failed} failed")
+    return 1 if failed else 0
+
+
+def desired_ruleset():
+    """Default branch is read-only on GitHub; only repository admins (the Helix sync) may move it."""
+    return {
+        "name": READ_ONLY_RULESET,
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "rules": [{"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
+        "bypass_actors": [{"actor_id": ADMIN_ROLE_ID, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+    }
+
+
+def ruleset_matches(current, wanted):
+    def bypass(rs):
+        return sorted((b.get("actor_type"), b.get("actor_id"), b.get("bypass_mode"))
+                      for b in rs.get("bypass_actors") or [])
+    want_ref = wanted["conditions"]["ref_name"]
+    have_ref = (current.get("conditions") or {}).get("ref_name") or {}
+    return (current.get("target") == wanted["target"]
+            and current.get("enforcement") == wanted["enforcement"]
+            and sorted(have_ref.get("include") or []) == sorted(want_ref["include"])
+            and sorted(have_ref.get("exclude") or []) == sorted(want_ref["exclude"])
+            and sorted(r.get("type") for r in current.get("rules") or [])
+            == sorted(r["type"] for r in wanted["rules"])
+            and bypass(current) == bypass(wanted))
+
+
+def apply_read_only_ruleset(dest_host, dest_org, repo):
+    """Return ("created"|"updated"|"already", None) or (None, problem)."""
+    def problem_of(err):
+        return err.splitlines()[-1] if err else "request failed"
+
+    code, out, err = run(
+        ["gh", "api", f"repos/{dest_org}/{repo}/rulesets?includes_parents=false",
+         "--jq", f'.[] | select(.name == "{READ_ONLY_RULESET}") | .id'],
+        env_host=dest_host,
+    )
+    if code != 0:
+        return None, f"cannot list rulesets ({problem_of(err)}); nothing changed"
+    ids = out.split()
+    wanted = desired_ruleset()
+    if ids:
+        code, out, err = run(["gh", "api", f"repos/{dest_org}/{repo}/rulesets/{ids[0]}"], env_host=dest_host)
+        if code != 0:
+            return None, f"cannot read ruleset {ids[0]} ({problem_of(err)}); nothing changed"
+        try:
+            if ruleset_matches(json.loads(out), wanted):
+                return "already", None
+        except ValueError:
+            pass
+        method, path, result = "PUT", f"repos/{dest_org}/{repo}/rulesets/{ids[0]}", "updated"
+    else:
+        method, path, result = "POST", f"repos/{dest_org}/{repo}/rulesets", "created"
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as body:
+        json.dump(wanted, body)
+    try:
+        code, _, err = run(["gh", "api", "-X", method, path, "--input", body.name], env_host=dest_host)
+    finally:
+        os.unlink(body.name)
+    if code != 0:
+        return None, problem_of(err)
+    return result, None
+
+
+def cmd_protect(args):
+    if not args.repo and not args.all:
+        raise SystemExit("ERROR: say what to protect: --repo NAME (repeatable), or --all for every "
+                         "mirror in your repos file that you administer")
+    repos = select_admin_mirrors(args)
+    if not repos:
+        log(f"Nothing to protect: you do not administer any matching private {args.dest_org} mirror.")
+        return 0 if args.all else 1
+    if not args.yes:
+        log(f"Repositories ({len(repos)}):")
+        for name in repos:
+            log(f"  {args.dest_org}/{name}")
+        if not sys.stdin.isatty():
+            raise SystemExit("ERROR: add --yes to protect without a prompt")
+        answer = input(f"Make the default branch read-only (admins bypass) on these {len(repos)} repositories? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            log("Stopped. Nothing was changed.")
+            return 1
+    counts = {"created": 0, "updated": 0, "already": 0}
+    failed = 0
+    for name in repos:
+        result, problem = apply_read_only_ruleset(args.dest_host, args.dest_org, name)
+        if problem:
+            failed += 1
+            log(f"  FAIL    {args.dest_org}/{name}: {problem}")
+        else:
+            counts[result] += 1
+            if result != "already":
+                log(f"  {result:<7} {args.dest_org}/{name}")
+    log(f"{counts['created']} created, {counts['updated']} updated, {counts['already']} already read-only, "
         f"{failed} failed")
     return 1 if failed else 0
 
@@ -595,7 +706,7 @@ def cmd_plan(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("discover", "plan", "request-access", "grant"))
+    parser.add_argument("command", choices=("discover", "plan", "request-access", "grant", "protect"))
     parser.add_argument("--repos-file", default=os.environ.get(
         "HELIX_MIRROR_REPOS", str(Path.home() / ".config" / "helix-mirror" / "repos.txt")))
     parser.add_argument("--no-access-file", help="default: no-access.txt next to the repos file")
@@ -610,16 +721,17 @@ def main(argv=None):
                         help="private github.com repo for access-request issues (empty: never file)")
     parser.add_argument("--user", help="grant: github.com username to add")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--repo", action="append", help="grant: this repository (repeatable)")
+    scope.add_argument("--repo", action="append", help="grant/protect: this repository (repeatable)")
     scope.add_argument("--all", action="store_true",
-                       help="grant: every mirror in your repos file that you administer (always asks)")
+                       help="grant/protect: every mirror in your repos file that you administer")
     parser.add_argument("--permission", choices=PERMISSIONS, default="pull", help="grant: default pull (read)")
     parser.add_argument("--allow-outside-collaborator", action="store_true",
                         help="grant: allow an account that is not a member of the destination org")
-    parser.add_argument("--yes", action="store_true", help="grant: do not ask for confirmation (needs --repo)")
+    parser.add_argument("--yes", action="store_true",
+                        help="grant (needs --repo) / protect: do not ask for confirmation")
     args = parser.parse_args(argv)
     commands = {"discover": cmd_discover, "plan": cmd_plan,
-                "request-access": cmd_request_access, "grant": cmd_grant}
+                "request-access": cmd_request_access, "grant": cmd_grant, "protect": cmd_protect}
     return commands[args.command](args)
 
 
