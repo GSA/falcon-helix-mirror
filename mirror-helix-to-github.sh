@@ -69,7 +69,6 @@ CONFLICTS_OUT=""
 REPO_ARGS=()
 
 log() { ts_log "$@"; }
-usage() { show_help "$0"; }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -89,7 +88,7 @@ while [ "$#" -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift ;;
         --allow-nonempty) ALLOW_NONEMPTY=1; shift ;;
         --conflicts-out) CONFLICTS_OUT="${2:?--conflicts-out needs a value}"; shift 2 ;;
-        -h|--help) usage; exit 0 ;;
+        -h|--help) show_help "$0"; exit 0 ;;
         --) shift; while [ "$#" -gt 0 ]; do REPO_ARGS+=("$1"); shift; done ;;
         -*) die "unknown option: $1" ;;
         *) REPO_ARGS+=("$1"); shift ;;
@@ -99,7 +98,6 @@ done
 if [ "${#REPO_ARGS[@]}" -eq 0 ]; then
     die "no repositories to process: every line of the repos file was blank or commented out, and no repository was given as an argument"
 fi
-log_count="${#REPO_ARGS[@]}"
 command -v git >/dev/null 2>&1 || die "git is not installed"
 if [ "$DRY_RUN" -eq 0 ]; then
     command -v gh >/dev/null 2>&1 || die "gh is not installed (needed to create private repos)"
@@ -150,7 +148,7 @@ trap cleanup EXIT
 log "source host : $SOURCE_HOST"
 log "destination : $DEST_HOST/$DEST_ORG (private)"
 log "workspace   : $WORKDIR"
-log "repositories: $log_count -> ${REPO_ARGS[*]}"
+log "repositories: ${#REPO_ARGS[@]} -> ${REPO_ARGS[*]}"
 log "protocol    : $PROTOCOL"
 if [ "$DRY_RUN" -eq 1 ]; then
     log "mode        : DRY RUN (no creation, no push)"

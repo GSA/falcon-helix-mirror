@@ -812,13 +812,6 @@ def create_pull_request(repo, pr_draft, dry_run):
     return _last_line(out).strip(), None
 
 
-def open_pull_request(repo, branch, base, title, body, dry_run):
-    """Open a PR on the Helix host with gh, pinned to that host."""
-    draft = PullRequestDraft(branch=branch, base=base, title=title, body=body)
-    _, error = create_pull_request(repo, draft, dry_run)
-    return error
-
-
 def view_pr(host, repo_slug, number, fields, cwd):
     return gh_json(
         ["pr", "view", str(number), "--repo", repo_slug, "--json", fields],
@@ -1111,12 +1104,12 @@ def _log_sync_summary(results, do_push):
             log(f"  OK    {record['repo']}")
 
 
-def run_sync(args, config, repos, do_push):
+def run_sync(args, repos, do_push):
     if not args.no_fetch and not args.skip_preflight:
         problem = preflight_helix(repos[0])
         if problem:
             die(problem)
-        log(f"preflight   : {config.source_host} reachable")
+        log(f"preflight   : {repos[0].config.source_host} reachable")
 
     results = []
     failures = 0
@@ -1139,7 +1132,7 @@ def run_sync(args, config, repos, do_push):
     return 0
 
 
-def run_push(args, config, repos):
+def run_push(args, repos):
     repo = _require_single_repo(repos, "push")
     session = SingleRepoSession(repo, args, branch=args.branch)
     log(f"=== {repo.path}")
@@ -1220,7 +1213,7 @@ def _open_or_reuse_helix_pr(session, gsa_pr, branch, base):
     return session.finish(0)
 
 
-def run_promote(args, config, repos):
+def run_promote(args, repos):
     repo = _require_single_repo(repos, "promote")
     if args.gsa_pr <= 0:
         die("--gsa-pr must be a positive integer")
@@ -1639,7 +1632,7 @@ class LandOperation:
         return self._reconcile_rewritten_merge(gsa_pr, helix_pr, helix_base, target_oid)
 
 
-def run_land(args, config, repos):
+def run_land(args, repos):
     repo = _require_single_repo(repos, "land")
     if args.gsa_pr <= 0 and args.helix_pr <= 0:
         die("land requires --gsa-pr and/or --helix-pr")
@@ -1741,8 +1734,8 @@ def build_parser():
 
 
 COMMAND_RUNNERS = {
-    "status": lambda args, config, repos: run_sync(args, config, repos, do_push=False),
-    "pull": lambda args, config, repos: run_sync(args, config, repos, do_push=True),
+    "status": lambda args, repos: run_sync(args, repos, do_push=False),
+    "pull": lambda args, repos: run_sync(args, repos, do_push=True),
     "push": run_push,
     "promote": run_promote,
     "land": run_land,
@@ -1766,7 +1759,7 @@ def main(argv=None):
         log(f"clones      : {config.into}")
         if args.dry_run:
             log("mode        : DRY RUN")
-        return COMMAND_RUNNERS[args.command](args, config, repos)
+        return COMMAND_RUNNERS[args.command](args, repos)
     finally:
         handle.close()
 

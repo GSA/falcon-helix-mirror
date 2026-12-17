@@ -136,10 +136,6 @@ def source_id(host, org, repo):
     return f"{host}/{org}/{repo}".lower()
 
 
-def source_ref(host, org, repo):
-    return SOURCE_REF_PREFIX + source_id(host, org, repo)
-
-
 def qualified_name(prefix, org, repo):
     return f"{prefix}{org}-{repo}"
 
@@ -223,17 +219,15 @@ def discover_helix(source_host):
     return repos, empty
 
 
-def append_specs(path, planned, dest_org):
+def append_specs(path, entries, dest_org):
     path.parent.mkdir(parents=True, exist_ok=True)
     new_file = not path.exists()
     with path.open("a", encoding="utf-8") as handle:
         if new_file:
             handle.write(FILE_HEADER.format(dest_org=dest_org))
-        for item in planned:
-            org, repo, dest = item[:3]
-            excluded = bool(item[3]) if len(item) > 3 else False
-            prefix = "# " if excluded else ""
-            handle.write(f"{prefix}{org}/{repo}={dest}\n")
+        for entry in entries:
+            prefix = "# " if entry.excluded else ""
+            handle.write(f"{prefix}{entry.org}/{entry.repo}={entry.dest}\n")
 
 
 def write_specs(path, entries, dest_org):
@@ -771,7 +765,7 @@ def _write_ruleset(dest_host, method, api_path, payload):
     return (None if code == 0 else last_error_line(err))
 
 
-def apply_read_only_ruleset(dest_host, dest_org, repo):
+def apply_merge_guard_ruleset(dest_host, dest_org, repo):
     """Return ("created"|"updated"|"already", None) or (None, problem)."""
     ruleset_id, problem = _find_existing_ruleset_id(dest_host, dest_org, repo)
     if problem:
@@ -804,7 +798,7 @@ def cmd_protect(args):
     counts = {"created": 0, "updated": 0, "already": 0}
     failed = 0
     for name in repos:
-        result, problem = apply_read_only_ruleset(args.dest_host, args.dest_org, name)
+        result, problem = apply_merge_guard_ruleset(args.dest_host, args.dest_org, name)
         if problem:
             failed += 1
             log(f"  FAIL    {args.dest_org}/{name}: {problem}")
