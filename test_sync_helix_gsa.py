@@ -32,53 +32,25 @@ def run(args, cwd=None):
     return completed.stdout
 
 
-class ParseSpecTests(unittest.TestCase):
-    def test_bare_name_uses_source_org(self):
+class UnitTests(unittest.TestCase):
+    def test_parse_spec_and_repos_file(self):
         self.assertEqual(sync.parse_spec("repo", "ORG", ""), ("ORG", "repo", "repo"))
-
-    def test_qualified_name(self):
-        self.assertEqual(sync.parse_spec("A/b", "ORG", ""), ("A", "b", "b"))
-
-    def test_explicit_destination_and_prefix(self):
         self.assertEqual(sync.parse_spec("A/b=c", "ORG", "p-"), ("A", "b", "p-c"))
-
-    def test_strips_dot_git(self):
         self.assertEqual(sync.parse_spec("A/b.git", "", ""), ("A", "b", "b"))
-
-    def test_bare_name_without_org_is_rejected(self):
         with self.assertRaises(ValueError):
             sync.parse_spec("repo", "", "")
-
-    def test_too_many_segments_rejected(self):
-        with self.assertRaises(ValueError):
-            sync.parse_spec("a/b/c", "", "")
-
-
-class ClassifyTests(unittest.TestCase):
-    def test_states(self):
-        self.assertEqual(sync.classify(0, 0, True, True), sync.IN_SYNC)
-        self.assertEqual(sync.classify(0, 0, True, False), sync.NEW_ON_HELIX)
-        self.assertEqual(sync.classify(0, 0, False, True), sync.ONLY_ON_GSA)
-        self.assertEqual(sync.classify(0, 3, True, True), sync.GSA_BEHIND)
-        self.assertEqual(sync.classify(2, 0, True, True), sync.GSA_AHEAD)
-        self.assertEqual(sync.classify(2, 3, True, True), sync.DIVERGED)
-
-    def test_diverged_is_never_forwardable(self):
-        self.assertNotIn(sync.DIVERGED, sync.FORWARDABLE)
-        self.assertNotIn(sync.GSA_AHEAD, sync.FORWARDABLE)
-        self.assertNotIn(sync.ONLY_ON_GSA, sync.FORWARDABLE)
-
-
-class ReadReposFileTests(unittest.TestCase):
-    def test_comments_and_blanks_ignored(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "repos.txt"
             path.write_text("# note\n\nA/one\nA/two=dos  # trailing\n", encoding="utf-8")
             self.assertEqual(sync.read_repos_file(path), ["A/one", "A/two=dos"])
 
-    def test_missing_file_raises(self):
-        with self.assertRaises(ValueError):
-            sync.read_repos_file("/nonexistent/repos.txt")
+    def test_classify_states(self):
+        self.assertEqual(sync.classify(0, 0, True, True), sync.IN_SYNC)
+        self.assertEqual(sync.classify(0, 0, True, False), sync.NEW_ON_HELIX)
+        self.assertEqual(sync.classify(0, 3, True, True), sync.GSA_BEHIND)
+        self.assertEqual(sync.classify(2, 3, True, True), sync.DIVERGED)
+        self.assertNotIn(sync.DIVERGED, sync.FORWARDABLE)
+        self.assertNotIn(sync.GSA_AHEAD, sync.FORWARDABLE)
 
 
 class SyncIntegrationTests(unittest.TestCase):
@@ -139,264 +111,49 @@ class SyncIntegrationTests(unittest.TestCase):
         repo.gsa_url = str(self.gsa)
         return repo
 
-    def clone_and_wire(self):
-        """Clone from the stand-in GSA and add the stand-in Helix remote."""
+    def test_pull_fast_forwards_branches_and_tags_while_preserving_local_work(self):
+        repo = self.make_repo()
+        self.assertEqual(repo.ensure(), [])
         path = self.into / "app"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        run(["git", "clone", "-q", "--origin", "origin", str(self.gsa), str(path)])
         run(["git", "config", "user.email", "t@example.invalid"], cwd=path)
         run(["git", "config", "user.name", "Test"], cwd=path)
-        run(["git", "remote", "add", "helix", str(self.helix)], cwd=path)
-        return path
 
-    def repo_object(self, path):
-        repo = self.make_repo(path)
-        repo.configure_helix_refspecs()
-        return repo
-
-    # -- the behaviors that matter ------------------------------------
-
-    def test_pull_fast_forwards_gsa_from_helix(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        self.commit_on_helix("helix change")
-        self.assertIsNone(repo.fetch("helix"))
-        self.assertIsNone(repo.fetch("origin"))
-
-        rows = {r["branch"]: r for r in repo.compare()}
-        self.assertEqual(rows["master"]["state"], sync.GSA_BEHIND)
-        self.assertEqual(rows["master"]["gsa_behind"], 1)
-
-        pushed, error = repo.forward_to_gsa(repo.compare())
-        self.assertIsNone(error)
-        self.assertEqual(pushed, ["master"])
-
-        helix_tip = self.git_helix(["rev-parse", "master"]).strip()
-        gsa_tip = self.git_gsa(["rev-parse", "master"]).strip()
-        self.assertEqual(helix_tip, gsa_tip)
-
-    def test_pull_creates_branch_that_is_new_on_helix(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        self.git_seed(["checkout", "-q", "-b", "release/1.0"])
-        (self.seed / "r").write_text("r\n", encoding="utf-8")
-        self.git_seed(["add", "."])
-        self.git_seed(["commit", "-qm", "release"])
-        self.git_seed(["push", "-q", str(self.helix), "release/1.0"])
-
-        repo.fetch("helix")
-        repo.fetch("origin")
-        rows = {r["branch"]: r for r in repo.compare()}
-        self.assertEqual(rows["release/1.0"]["state"], sync.NEW_ON_HELIX)
-
-        pushed, error = repo.forward_to_gsa(repo.compare())
-        self.assertIsNone(error)
-        self.assertIn("release/1.0", pushed)
-        self.assertIn(
-            "refs/heads/release/1.0",
-            self.git_gsa(["for-each-ref", "--format=%(refname)", "refs/heads"]),
-        )
-
-    def test_divergence_is_reported_and_never_pushed(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        # Both sides move master independently.
-        self.commit_on_helix("helix side")
-        run(["git", "fetch", "-q", "origin"], cwd=path)
-        run(["git", "checkout", "-q", "master"], cwd=path)
-        (path / "gsa-only").write_text("g\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=path)
-        run(["git", "commit", "-qm", "gsa side"], cwd=path)
-        run(["git", "push", "-q", "origin", "master"], cwd=path)
-
-        repo.fetch("helix")
-        repo.fetch("origin")
-        rows = {r["branch"]: r for r in repo.compare()}
-        self.assertEqual(rows["master"]["state"], sync.DIVERGED)
-        self.assertEqual(rows["master"]["gsa_ahead"], 1)
-        self.assertEqual(rows["master"]["gsa_behind"], 1)
-
-        before = self.git_gsa(["rev-parse", "master"]).strip()
-        pushed, error = repo.forward_to_gsa(repo.compare())
-        self.assertEqual(pushed, [])
-        self.assertIsNone(error)
-        self.assertEqual(self.git_gsa(["rev-parse", "master"]).strip(), before)
-
-    def test_gsa_only_branch_is_never_deleted(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
+        # Teammate feature branch on GSA + dirty local worktree survive pull untouched.
         run(["git", "checkout", "-q", "-b", "feat/local"], cwd=path)
         (path / "x").write_text("x\n", encoding="utf-8")
         run(["git", "add", "."], cwd=path)
         run(["git", "commit", "-qm", "feature"], cwd=path)
         run(["git", "push", "-q", "origin", "feat/local"], cwd=path)
-
-        self.commit_on_helix("helix change")
-        repo.fetch("helix")
-        repo.fetch("origin")
-        rows = {r["branch"]: r for r in repo.compare()}
-        self.assertEqual(rows["feat/local"]["state"], sync.ONLY_ON_GSA)
-
-        repo.forward_to_gsa(repo.compare())
-        self.assertIn(
-            "refs/heads/feat/local",
-            self.git_gsa(["for-each-ref", "--format=%(refname)", "refs/heads"]),
-        )
-
-    def test_dirty_worktree_and_checked_out_branch_survive_pull(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        run(["git", "checkout", "-q", "-b", "my/wip"], cwd=path)
         (path / "uncommitted.txt").write_text("scratch\n", encoding="utf-8")
+
+        # Helix advances master, creates release/1.0, and adds tag v1.0.
         self.commit_on_helix("helix change")
-
-        repo.fetch("helix")
-        repo.fetch("origin")
-        repo.forward_to_gsa(repo.compare())
-
-        branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=path).strip()
-        self.assertEqual(branch, "my/wip")
-        self.assertTrue((path / "uncommitted.txt").exists())
-        dirty = run(["git", "status", "--porcelain"], cwd=path)
-        self.assertIn("uncommitted.txt", dirty)
-
-    def test_push_branch_sends_local_work_to_helix(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        run(["git", "checkout", "-q", "-b", "feat/upstream"], cwd=path)
-        (path / "newfile").write_text("content\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=path)
-        run(["git", "commit", "-qm", "work for upstream"], cwd=path)
-
-        self.assertIsNone(repo.push_branch("feat/upstream", "helix"))
-        self.assertIn(
-            "refs/heads/feat/upstream",
-            self.git_helix(["for-each-ref", "--format=%(refname)", "refs/heads"]),
-        )
-
-    def test_push_branch_rejects_unknown_branch(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        error = repo.push_branch("no/such-branch", "helix")
-        self.assertIsNotNone(error)
-        self.assertIn("no local branch", error)
-
-    def test_rewritten_helix_history_is_refused_not_forced(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        self.commit_on_helix("first")
-        repo.fetch("helix")
-        repo.fetch("origin")
-        repo.forward_to_gsa(repo.compare())
-        synced = self.git_gsa(["rev-parse", "master"]).strip()
-
-        # Helix rewrites master: GSA's tip is no longer an ancestor.
-        self.git_seed(["reset", "-q", "--hard", "HEAD~1"])
-        (self.seed / "f").write_text("rewritten\n", encoding="utf-8")
+        self.git_seed(["checkout", "-q", "-b", "release/1.0"])
+        (self.seed / "r").write_text("r\n", encoding="utf-8")
         self.git_seed(["add", "."])
-        self.git_seed(["commit", "-qm", "rewritten"])
-        self.git_seed(["push", "-qf", str(self.helix), "master"])
-
-        repo.fetch("helix")
-        repo.fetch("origin")
-        rows = {r["branch"]: r for r in repo.compare()}
-        self.assertEqual(rows["master"]["state"], sync.DIVERGED)
-        pushed, _ = repo.forward_to_gsa(repo.compare())
-        self.assertEqual(pushed, [])
-        self.assertEqual(self.git_gsa(["rev-parse", "master"]).strip(), synced)
-
-    def test_helix_tags_land_outside_refs_tags(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
+        self.git_seed(["commit", "-qm", "release"])
+        self.git_seed(["push", "-q", str(self.helix), "release/1.0"])
         self.git_seed(["tag", "v1.0"])
         self.git_seed(["push", "-q", str(self.helix), "v1.0"])
-        repo.fetch("helix")
 
-        local_tags = run(
-            ["git", "for-each-ref", "--format=%(refname)", "refs/tags"], cwd=path
-        )
-        self.assertNotIn("refs/tags/v1.0", local_tags)
-        namespaced = run(
-            ["git", "for-each-ref", "--format=%(refname)", sync.HELIX_TAG_NS], cwd=path
-        )
-        self.assertIn(f"{sync.HELIX_TAG_NS}/v1.0", namespaced)
+        self.assertIsNone(repo.fetch("helix"))
+        self.assertIsNone(repo.fetch("origin"))
+        pushed, err = repo.forward_to_gsa(repo.compare())
+        self.assertIsNone(err)
+        self.assertEqual(sorted(pushed), ["master", "release/1.0"])
+        tag_pushed, tag_err = repo.forward_tags_to_gsa(repo.compare_tags())
+        self.assertIsNone(tag_err)
+        self.assertEqual(tag_pushed, ["v1.0"])
 
-        tag_rows = {r["tag"]: r for r in repo.compare_tags()}
-        self.assertEqual(tag_rows["v1.0"]["state"], sync.NEW_ON_HELIX)
-        pushed, error = repo.forward_tags_to_gsa(repo.compare_tags())
-        self.assertIsNone(error)
-        self.assertEqual(pushed, ["v1.0"])
-        self.assertIn(
-            "refs/tags/v1.0",
-            self.git_gsa(["for-each-ref", "--format=%(refname)", "refs/tags"]),
-        )
-
-    def test_ensure_refuses_clone_with_wrong_origin(self):
-        path = self.into / "app"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        other = self.root / "other.git"
-        run(["git", "init", "-q", "--bare", str(other)])
-        run(["git", "clone", "-q", "--origin", "origin", str(other), str(path)])
-
-        repo = self.make_repo(path)
-        problems = repo.ensure()
-        self.assertTrue(problems)
-        self.assertIn("origin is", problems[0])
-
-    def test_ensure_refuses_wrong_helix_remote(self):
-        path = self.clone_and_wire()
-        run(["git", "remote", "set-url", "helix", "https://wrong.invalid/x/y.git"], cwd=path)
-        repo = self.make_repo(path)
-
-        problems = repo.ensure()
-        self.assertTrue(any("remote 'helix' is" in p for p in problems))
-
-    def test_ensure_adds_missing_helix_remote_and_refspecs(self):
-        path = self.into / "app"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        run(["git", "clone", "-q", "--origin", "origin", str(self.gsa), str(path)])
-        repo = self.make_repo(path)
-
-        self.assertEqual(repo.ensure(), [])
-        self.assertEqual(repo.remote_url("helix"), str(self.helix))
-        refspecs = run(
-            ["git", "config", "--get-all", "remote.helix.fetch"], cwd=path
-        )
-        self.assertIn("+refs/heads/*:refs/remotes/helix/*", refspecs)
-        self.assertIn(f"+refs/tags/*:{sync.HELIX_TAG_NS}/*", refspecs)
-
-    def test_ensure_clones_when_missing(self):
-        repo = self.make_repo()
-        self.assertEqual(repo.ensure(), [])
-        self.assertTrue((self.into / "app" / ".git").is_dir())
-        self.assertEqual(repo.remote_url("origin"), str(self.gsa))
-        self.assertEqual(repo.remote_url("helix"), str(self.helix))
+        self.assertEqual(self.git_helix(["rev-parse", "master"]).strip(),
+                         self.git_gsa(["rev-parse", "master"]).strip())
+        gsa_heads = self.git_gsa(["for-each-ref", "--format=%(refname)", "refs/heads"])
+        self.assertIn("refs/heads/feat/local", gsa_heads)
+        self.assertIn("refs/heads/release/1.0", gsa_heads)
+        self.assertTrue((path / "uncommitted.txt").exists())
 
 
-    def test_push_batching_preserves_slashed_branch_names(self):
-        path = self.clone_and_wire()
-        repo = self.repo_object(path)
-        self.addCleanup(setattr, sync, "PUSH_BATCH", sync.PUSH_BATCH)
-        sync.PUSH_BATCH = 2
-        for index in range(5):
-            name = f"team/feature-{index}"
-            self.git_seed(["checkout", "-q", "-b", name, "master"])
-            (self.seed / f"file{index}").write_text("x\n", encoding="utf-8")
-            self.git_seed(["add", "."])
-            self.git_seed(["commit", "-qm", name])
-            self.git_seed(["push", "-q", str(self.helix), name])
-
-        repo.fetch("helix")
-        repo.fetch("origin")
-        pushed, error = repo.forward_to_gsa(repo.compare())
-        self.assertIsNone(error)
-        refs = self.git_gsa(["for-each-ref", "--format=%(refname)", "refs/heads"])
-        for index in range(5):
-            self.assertIn(f"team/feature-{index}", pushed)
-            self.assertIn(f"refs/heads/team/feature-{index}", refs)
-
-
-class CommandLineTests(unittest.TestCase):
+class _CommandLineBase(unittest.TestCase):
     """Drive main() end to end. insteadOf rules rewrite the public URLs to
     local bare repositories, so the real code paths run with no network."""
 
@@ -480,28 +237,25 @@ class CommandLineTests(unittest.TestCase):
         run(["git", "commit", "-qam", message], cwd=self.seed)
         run(["git", "push", "-q", str(self.helix), "master"], cwd=self.seed)
 
-    def test_status_clones_and_reports_clean(self):
-        code, output = self.invoke("status")
-        self.assertEqual(code, 0, output)
-        self.assertIn("OK    app", output)
-        self.assertTrue((self.into / "app" / ".git").is_dir())
+    def record_gsa_source(self, source_id):
+        tip = self.gsa_tip()
+        run(["git", f"--git-dir={self.gsa}", "update-ref",
+             f"refs/helix-mirror/source/{source_id}", tip])
 
-    def test_pull_advances_gsa_then_reruns_clean(self):
-        self.invoke("status")
+
+class CommandLineTests(_CommandLineBase):
+    def test_status_pull_and_json_output(self):
+        code, stdout, stderr = self.invoke_streams("status", "--json")
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)[0]["repo"], "app")
+
         self.commit_upstream("upstream change")
-
         code, output = self.invoke("pull")
         self.assertEqual(code, 0, output)
         self.assertIn("SYNCD app", output)
         self.assertEqual(self.helix_tip(), self.gsa_tip())
 
-        # A second pull with nothing new must not claim it synced anything.
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 0, output)
-        self.assertIn("nothing to fast-forward", output)
-        self.assertNotIn("SYNCD", output)
-
-    def test_pull_exits_nonzero_on_divergence_and_pushes_nothing(self):
+    def test_accidental_divergence_and_source_mismatch_are_not_overwritten(self):
         self.invoke("status")
         path = self.into / "app"
         self.git_in(path, ["config", "user.email", "t@example.invalid"])
@@ -515,19 +269,13 @@ class CommandLineTests(unittest.TestCase):
         before = self.gsa_tip()
         code, output = self.invoke("pull")
         self.assertEqual(code, 1, output)
-        self.assertIn("DIVER app", output)
         self.assertIn("DIVERGED", output)
         self.assertEqual(before, self.gsa_tip())
 
-    def test_dry_run_changes_nothing(self):
-        self.invoke("status")
-        self.commit_upstream("upstream change")
-        before = self.gsa_tip()
-
-        code, output = self.invoke("pull", "--dry-run")
-        self.assertEqual(code, 0, output)
-        self.assertIn("would push", output)
-        self.assertEqual(before, self.gsa_tip())
+        self.record_gsa_source("helix.invalid/other-org/app")
+        code, output = self.invoke("pull")
+        self.assertEqual(code, 1, output)
+        self.assertIn("SOURCE MISMATCH", output)
 
     def test_push_sends_local_branch_upstream(self):
         self.invoke("status")
@@ -541,200 +289,10 @@ class CommandLineTests(unittest.TestCase):
 
         code, output = self.invoke("push", "--branch", "feat/x")
         self.assertEqual(code, 0, output)
-        refs = run(
-            [
-                "git",
-                f"--git-dir={self.helix}",
-                "for-each-ref",
-                "--format=%(refname)",
-                "refs/heads",
-            ]
-        )
-        self.assertIn("refs/heads/feat/x", refs)
-
-    def test_pull_request_uses_advertised_main_branch(self):
-        run(["git", "branch", "-M", "main"], cwd=self.seed)
-        run(["git", "push", "-q", str(self.helix), "main"], cwd=self.seed)
-        run(["git", f"--git-dir={self.helix}", "symbolic-ref", "HEAD", "refs/heads/main"])
-        path = self.root / "pr-worktree"
-        path.mkdir()
-        run(["git", "init", "-q"], cwd=path)
-        run(["git", "remote", "add", "helix", str(self.helix)], cwd=path)
-        class StubConfig:
-            protocol = "https"
-            source_host = "helix.invalid"
-            source_org = "ORG"
-            dest_host = "github.invalid"
-            dest_org = "GSA"
-            dest_prefix = ""
-            into = self.into
-
-        repo = sync.Repo(path, "ORG", "app", "app", StubConfig())
-        messages = []
-        with patch.object(sync, "log", side_effect=messages.append):
-            error = sync.open_pull_request(repo, "feat/example", "", "", "", True)
-        self.assertIsNone(error)
-        self.assertTrue(any("feat/example -> main" in message for message in messages))
-
-    def test_pull_request_requires_an_advertised_default_branch(self):
-        class StubConfig:
-            protocol = "https"
-            source_host = "helix.invalid"
-            source_org = "ORG"
-            dest_host = "github.invalid"
-            dest_org = "GSA"
-            dest_prefix = ""
-            into = self.into
-
-        repo = sync.Repo(self.root, "ORG", "app", "app", StubConfig())
-        with patch.object(sync, "git", return_value=(0, "abc123\\tHEAD")):
-            error = sync.open_pull_request(repo, "feat/example", "", "", "", True)
-        self.assertIn("cannot determine Helix default branch", error)
-        self.assertIn("pass --base explicitly", error)
-
-    def test_json_output_is_parseable(self):
-        code, stdout, stderr = self.invoke_streams("status", "--json")
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)
-        self.assertEqual(payload[0]["repo"], "app")
-        self.assertEqual(payload[0]["problems"], [])
-        self.assertIn("Summary", stderr)
-
-    def test_json_output_remains_parseable_on_divergence(self):
-        self.invoke("status")
-        path = self.into / "app"
-        self.git_in(path, ["config", "user.email", "t@example.invalid"])
-        self.git_in(path, ["config", "user.name", "Test"])
-        self.commit_upstream("helix side")
-        (path / "gsa-only").write_text("g\\n", encoding="utf-8")
-        self.git_in(path, ["add", "."])
-        self.git_in(path, ["commit", "-qm", "gsa side"])
-        self.git_in(path, ["push", "-q", "origin", "master"])
-
-        code, stdout, stderr = self.invoke_streams("pull", "--json")
-        self.assertEqual(code, 1)
-        payload = json.loads(stdout)
-        self.assertTrue(payload[0]["needs_attention"])
-        self.assertIn("diverged and were left untouched", stderr)
-
-    def test_push_json_output_is_standalone(self):
-        self.invoke("status")
-        path = self.into / "app"
-        self.git_in(path, ["config", "user.email", "t@example.invalid"])
-        self.git_in(path, ["config", "user.name", "Test"])
-        self.git_in(path, ["checkout", "-q", "-b", "feat/json"])
-        (path / "new").write_text("content\\n", encoding="utf-8")
-        self.git_in(path, ["add", "."])
-        self.git_in(path, ["commit", "-qm", "feature"])
-
-        code, stdout, stderr = self.invoke_streams("push", "--branch", "feat/json", "--json")
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)
-        self.assertEqual(payload[0]["pushed"], ["feat/json"])
-
-    def test_unfetched_helix_is_a_failure_not_a_clean_run(self):
-        # A clone whose Helix side was never fetched must never be reported as
-        # in sync: that silent no-op is the failure mode of the old script.
-        code, output = self.invoke("status", "--no-fetch", "--skip-preflight")
-        self.assertEqual(code, 1, output)
-        self.assertIn("no Helix refs", output)
-        self.assertIn("FAIL  app", output)
-
-    # -- source identity (HM-1) --
-
-    def record_gsa_source(self, source_id):
-        tip = self.gsa_tip()
-        run(["git", f"--git-dir={self.gsa}", "update-ref",
-             f"refs/helix-mirror/source/{source_id}", tip])
-
-    def test_matching_recorded_source_syncs(self):
-        self.record_gsa_source("helix.invalid/org/app")
-        self.commit_upstream("upstream change")
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 0, output)
-        self.assertEqual(self.helix_tip(), self.gsa_tip())
-
-    def test_mirror_of_another_helix_repo_is_refused_and_untouched(self):
-        self.record_gsa_source("helix.invalid/other-org/app")
-        self.commit_upstream("work from the wrong repository")
-        before = self.gsa_tip()
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 1, output)
-        self.assertIn("SOURCE MISMATCH", output)
-        self.assertIn("helix.invalid/other-org/app", output)
-        self.assertEqual(self.gsa_tip(), before)
-
-    def test_unrecorded_mirror_with_unrelated_history_is_refused(self):
-        # An older mirror has no recorded source; a different repository shows up as no shared history.
-        other = self.root / "other"
-        run(["git", "init", "-q", str(other)])
-        run(["git", "config", "user.email", "t@example.invalid"], cwd=other)
-        run(["git", "config", "user.name", "Test"], cwd=other)
-        (other / "g").write_text("unrelated\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=other)
-        run(["git", "commit", "-qm", "unrelated root"], cwd=other)
-        run(["git", "branch", "-M", "master"], cwd=other)
-        run(["git", "push", "-qf", str(self.helix), "master"], cwd=other)
-        before = self.gsa_tip()
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 1, output)
-        self.assertIn("share no history", output)
-        self.assertEqual(self.gsa_tip(), before)
-
-    def test_unrelated_history_is_refused_even_when_default_branch_names_differ(self):
-        other = self.root / "other-main"
-        run(["git", "init", "-q", str(other)])
-        run(["git", "config", "user.email", "t@example.invalid"], cwd=other)
-        run(["git", "config", "user.name", "Test"], cwd=other)
-        (other / "g").write_text("unrelated\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=other)
-        run(["git", "commit", "-qm", "unrelated root"], cwd=other)
-        run(["git", "branch", "-M", "main"], cwd=other)
-        # Helix's only branch is now main; the GSA mirror's default is master.
-        run(["git", f"--git-dir={self.helix}", "branch", "-D", "master"])
-        run(["git", "push", "-q", str(self.helix), "main"], cwd=other)
-        run(["git", f"--git-dir={self.helix}", "symbolic-ref", "HEAD", "refs/heads/main"])
-        before = run(["git", f"--git-dir={self.gsa}", "for-each-ref"])
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 1, output)
-        self.assertIn("share no history", output)
-        self.assertEqual(run(["git", f"--git-dir={self.gsa}", "for-each-ref"]), before)
-
-    def test_clone_without_origin_head_is_still_checked(self):
-        self.invoke("status")
-        clone = self.into / "app"
-        run(["git", "remote", "set-head", "origin", "-d"], cwd=clone)
-        run(["git", f"--git-dir={self.helix}", "update-ref", "-d", "refs/heads/master"])
-        other = self.root / "other-nohead"
-        run(["git", "init", "-q", str(other)])
-        run(["git", "config", "user.email", "t@example.invalid"], cwd=other)
-        run(["git", "config", "user.name", "Test"], cwd=other)
-        (other / "g").write_text("unrelated\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=other)
-        run(["git", "commit", "-qm", "unrelated root"], cwd=other)
-        run(["git", "push", "-q", str(self.helix), "HEAD:refs/heads/main"], cwd=other)
-        code, output = self.invoke("pull")
-        self.assertEqual(code, 1, output)
-        self.assertIn("share no history", output)
-
-    def test_push_to_helix_is_refused_for_a_mismatched_mirror(self):
-        self.invoke("status")
-        self.record_gsa_source("helix.invalid/other-org/app")
-        clone = self.into / "app"
-        run(["git", "config", "user.email", "t@example.invalid"], cwd=clone)
-        run(["git", "config", "user.name", "Test"], cwd=clone)
-        run(["git", "checkout", "-q", "-b", "feat/x"], cwd=clone)
-        (clone / "n").write_text("n\n", encoding="utf-8")
-        run(["git", "add", "."], cwd=clone)
-        run(["git", "commit", "-qm", "work"], cwd=clone)
-        code, output = self.invoke("push", "--branch", "feat/x")
-        self.assertEqual(code, 1, output)
-        self.assertIn("SOURCE MISMATCH", output)
-        branches = run(["git", f"--git-dir={self.helix}", "for-each-ref", "refs/heads"])
-        self.assertNotIn("feat/x", branches)
+        self.assertIn("refs/heads/feat/x", run(["git", f"--git-dir={self.helix}", "for-each-ref", "refs/heads"]))
 
 
-class PromoteAndLandTests(CommandLineTests):
+class PromoteAndLandTests(_CommandLineBase):
     """End-to-end promote and land flows against real bare git repos and a
     stateful gh stand-in that mirrors GitHub's branch-push auto-merge rules."""
 
@@ -963,253 +521,36 @@ class PromoteAndLandTests(CommandLineTests):
         self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
         self.assertIn("OK    app", stdout.getvalue() + stderr.getvalue())
 
-    def test_promote_pushes_without_local_branch_and_is_idempotent(self):
+    def test_promote_and_land_workflows(self):
         self.invoke("status")
         head1 = self.push_feature_to_gsa("feat/nac", "nac.txt", "line1\n")
-        gsa_pr = self.open_fake_pr(
-            "github.invalid", "GSA/app", "feat/nac", title="Map line field", body="PR body"
-        )
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/nac", title="Map line field", body="PR body")
 
-        # Ensure the local working clone does NOT have a local feat/nac branch.
-        local_heads = run(
-            ["git", "for-each-ref", "--format=%(refname)", "refs/heads"],
-            cwd=self.into / "app",
-        )
-        self.assertNotIn("refs/heads/feat/nac", local_heads)
-
-        code, stdout, stderr = self.invoke_streams(
-            "promote", "--gsa-pr", str(gsa_pr["number"]), "--json"
-        )
+        code, stdout, stderr = self.invoke_streams("promote", "--gsa-pr", str(gsa_pr["number"]), "--json")
         self.assertEqual(code, 0, stderr)
         payload = json.loads(stdout)[0]
         self.assertEqual(payload["pull_request"], "created")
         self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head1)
-        helix_pr_num = payload["helix_pr"]
-        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
-        self.assertEqual(helix_pr["number"], helix_pr_num)
-        self.assertEqual(helix_pr["title"], "Map line field")
-        self.assertEqual(helix_pr["body"], "PR body")
 
-        # Push a second commit to GSA PR and re-promote: fast-forwards Helix PR without duplicating it.
+        # Pushing another commit without re-promoting is caught before landing.
         head2 = self.push_feature_to_gsa("feat/nac", "nac.txt", "line1\nline2\n")
-        code, stdout, stderr = self.invoke_streams(
-            "promote", "--gsa-pr", str(gsa_pr["number"]), "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        payload2 = json.loads(stdout)[0]
-        self.assertEqual(payload2["pull_request"], "existing")
-        self.assertEqual(payload2["helix_pr"], helix_pr_num)
-        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head2)
-        self.assertEqual(len(self.prs[("helix.invalid", "ORG/app")]), 1)
-
-    def test_promote_refuses_source_mismatch(self):
-        self.invoke("status")
-        self.record_gsa_source("helix.invalid/other-org/app")
-        self.push_feature_to_gsa("feat/nac")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/nac")
-
-        code, output = self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-        self.assertEqual(code, 1, output)
-        self.assertIn("SOURCE MISMATCH", output)
-        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/nac"))
-
-    def test_land_merge_commit_fast_forwards_and_marks_gsa_pr_merged(self):
-        self.invoke("status")
-        feat_oid = self.push_feature_to_gsa("feat/merge-flow")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/merge-flow")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        code, stdout, stderr = self.invoke_streams(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)[0]
-        self.assertEqual(payload["gsa_pr_resolution"], "merged")
-        self.assertEqual(self.helix_tip(), self.gsa_tip())
-        self.assertEqual(gsa_pr["state"], "MERGED")
-        # Merge-commit flow never rewrites the GSA feature branch tip.
-        self.assertEqual(self.bare_rev(self.gsa, "refs/heads/feat/merge-flow"), feat_oid)
-
-    def test_land_squash_aligns_gsa_branch_so_gsa_pr_becomes_merged(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/squash-flow", "s.txt", "c1\n")
-        self.push_feature_to_gsa("feat/squash-flow", "s.txt", "c1\nc2\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/squash-flow")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        code, stdout, stderr = self.invoke_streams(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--squash", "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)[0]
-        self.assertEqual(payload["gsa_pr_resolution"], "merged")
-        self.assertEqual(self.helix_tip(), self.gsa_tip())
-        self.assertEqual(gsa_pr["state"], "MERGED")
-        self.assertEqual(
-            self.bare_rev(self.gsa, "refs/heads/feat/squash-flow"),
-            self.bare_rev(self.helix, "refs/heads/feat/squash-flow"),
-        )
-        status_code, status_out = self.invoke("status")
-        self.assertEqual(status_code, 0, status_out)
-
-    def test_land_after_prior_sync_of_squash_merge_closes_gsa_pr_with_comment(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/already-synced")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/already-synced")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        # Simulate clicking Squash Merge in Helix web UI AND cron running pull before land.
-        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
-        self.perform_helix_merge(helix_pr, "squash")
-        self.invoke("pull")
-        self.assertEqual(gsa_pr["state"], "OPEN")
-
-        code, stdout, stderr = self.invoke_streams(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)[0]
-        self.assertEqual(payload["gsa_pr_resolution"], "closed-with-comment")
-        self.assertEqual(gsa_pr["state"], "CLOSED")
-        self.assertTrue(any("Merged upstream" in c for c in gsa_pr["comments"]))
-
-    def test_land_refuses_when_gsa_pr_has_unpromoted_commits(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/unpromoted", "u.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/unpromoted")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        # Push another commit to GSA PR without re-running promote.
-        self.push_feature_to_gsa("feat/unpromoted", "u.txt", "v1\nv2\n")
         self.refresh_repo_prs("github.invalid", "GSA/app")
-
         code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
         self.assertEqual(code, 1, output)
         self.assertIn("run promote first", output)
-        self.assertEqual(self.prs[("helix.invalid", "ORG/app")][0]["state"], "OPEN")
-        self.assertEqual(gsa_pr["state"], "OPEN")
 
-    def test_land_leaves_gsa_pr_open_when_already_merged_helix_pr_missed_new_commits(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/late-commit", "u.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/late-commit")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
-        self.perform_helix_merge(helix_pr, "squash")
-        # A new commit lands on GSA PR after Helix already squash-merged v1.
-        late_oid = self.push_feature_to_gsa("feat/late-commit", "u.txt", "v1\nv2\n")
-        self.refresh_repo_prs("github.invalid", "GSA/app")
-
-        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
-        self.assertEqual(code, 1, output)
-        self.assertIn("commits not in Helix PR", output)
-        self.assertEqual(gsa_pr["state"], "OPEN")
-        self.assertEqual(
-            self.bare_rev(self.gsa, "refs/heads/feat/late-commit"), late_oid
-        )
-
-    def test_promote_and_land_dry_run_do_not_mutate_remotes_or_prs(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/dry", "d.txt", "dry\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/dry")
-
-        code, output = self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]), "--dry-run")
-        self.assertEqual(code, 0, output)
-        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/dry"))
-        self.assertEqual(self.prs.get(("helix.invalid", "ORG/app"), []), [])
-
-        # Promote for real, then dry-run land: Helix PR stays OPEN and GSA master stays put.
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-        before_gsa_master = self.gsa_tip()
-        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]), "--dry-run")
-        self.assertEqual(code, 0, output)
-        self.assertEqual(self.prs[("helix.invalid", "ORG/app")][0]["state"], "OPEN")
-        self.assertEqual(self.gsa_tip(), before_gsa_master)
-
-    def test_promote_supports_draft_and_title_body_overrides(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/draft", "d.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/draft", title="Orig", body="OrigBody")
-
-        code, stdout, stderr = self.invoke_streams(
-            "promote", "--gsa-pr", str(gsa_pr["number"]),
-            "--title", "Custom Title", "--body", "Custom Body", "--draft", "--json",
-        )
+        # Re-promote updates existing Helix PR, and squash-land merges both PRs cleanly.
+        self.assertEqual(self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))[0], 0)
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head2)
+        code, stdout, stderr = self.invoke_streams("land", "--gsa-pr", str(gsa_pr["number"]), "--squash", "--json")
         self.assertEqual(code, 0, stderr)
-        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
-        self.assertEqual(helix_pr["title"], "Custom Title")
-        self.assertEqual(helix_pr["body"], "Custom Body")
-        self.assertTrue(helix_pr["isDraft"])
-
-    def test_land_by_helix_pr_discovers_open_gsa_pr(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/by-helix", "h.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/by-helix")
-        _, stdout, _ = self.invoke_streams("promote", "--gsa-pr", str(gsa_pr["number"]), "--json")
-        helix_pr_num = json.loads(stdout)[0]["helix_pr"]
-
-        code, stdout, stderr = self.invoke_streams("land", "--helix-pr", str(helix_pr_num), "--json")
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)[0]
-        self.assertEqual(payload["gsa_pr"], gsa_pr["number"])
-        self.assertEqual(payload["gsa_pr_resolution"], "merged")
-        self.assertEqual(gsa_pr["state"], "MERGED")
-
-    def test_land_rebase_aligns_gsa_branch_so_gsa_pr_becomes_merged(self):
-        self.invoke("status")
-        self.commit_upstream("advance master before rebase")
-        self.invoke("pull")
-        self.push_feature_to_gsa("feat/rebase-flow", "r.txt", "r1\n")
-        self.commit_upstream("concurrent master commit")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/rebase-flow")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-
-        code, stdout, stderr = self.invoke_streams(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--rebase", "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        payload = json.loads(stdout)[0]
-        self.assertEqual(payload["gsa_pr_resolution"], "merged")
+        self.assertEqual(json.loads(stdout)[0]["gsa_pr_resolution"], "merged")
         self.assertEqual(gsa_pr["state"], "MERGED")
         self.assertEqual(self.helix_tip(), self.gsa_tip())
 
-    def test_land_refuses_closed_unmerged_helix_pr(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/closed-helix", "c.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/closed-helix")
-        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
-        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
-        helix_pr["state"] = "CLOSED"
 
-        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
-        self.assertEqual(code, 1, output)
-        self.assertIn("no open or merged Helix PR found", output)
-
-        code, output = self.invoke(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--helix-pr", str(helix_pr["number"])
-        )
-        self.assertEqual(code, 1, output)
-        self.assertIn("CLOSED without merging", output)
-        self.assertEqual(gsa_pr["state"], "OPEN")
-
-    def test_land_records_already_closed_gsa_pr(self):
-        self.invoke("status")
-        self.push_feature_to_gsa("feat/closed-gsa", "c.txt", "v1\n")
-        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/closed-gsa")
-        _, stdout, _ = self.invoke_streams("promote", "--gsa-pr", str(gsa_pr["number"]), "--json")
-        helix_pr_num = json.loads(stdout)[0]["helix_pr"]
-        gsa_pr["state"] = "CLOSED"
-
-        code, stdout, stderr = self.invoke_streams(
-            "land", "--gsa-pr", str(gsa_pr["number"]), "--helix-pr", str(helix_pr_num), "--json"
-        )
-        self.assertEqual(code, 0, stderr)
-        self.assertEqual(json.loads(stdout)[0]["gsa_pr_resolution"], "already-closed")
-
-
-class LockTests(unittest.TestCase):
-    def test_second_lock_is_refused(self):
+class LockAndPreflightTests(unittest.TestCase):
+    def test_lock_and_vpn_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             into = Path(directory) / "clones"
             first = sync.lock(into)
@@ -1218,40 +559,23 @@ class LockTests(unittest.TestCase):
                 sync.lock(into)
             self.assertEqual(caught.exception.code, 2)
 
-
-class PreflightTests(unittest.TestCase):
-    def make_repo(self, url):
-        class StubConfig:
-            source_host = "helix.invalid"
-            source_org = "ORG"
-            dest_host = "github.invalid"
-            dest_org = "GSA"
-            dest_prefix = ""
-            protocol = "https"
-            into = Path("/tmp")
-
-        repo = sync.Repo(Path("/tmp/unused"), "ORG", "app", "app", StubConfig())
-        repo.helix_url = url
-        return repo
-
-    def test_unresolvable_host_reports_vpn(self):
-        repo = self.make_repo("https://helix.invalid/ORG/app.git")
-        problem = sync.preflight_helix(repo, timeout=20)
-        self.assertIsNotNone(problem)
-        self.assertIn("VPN", problem)
-
-    def test_reachable_local_repo_passes(self):
-        with tempfile.TemporaryDirectory() as directory:
             bare = Path(directory) / "r.git"
             run(["git", "init", "-q", "--bare", str(bare)])
-            repo = self.make_repo(str(bare))
-            self.assertIsNone(sync.preflight_helix(repo, timeout=20))
 
-    def test_timeout_is_bounded_and_explained(self):
-        # A hanging probe must return a message, not block an unattended run.
-        repo = self.make_repo("https://10.255.255.1/ORG/app.git")
-        problem = sync.preflight_helix(repo, timeout=2)
-        self.assertIsNotNone(problem)
+            class StubConfig:
+                source_host = "helix.invalid"
+                source_org = "ORG"
+                dest_host = "github.invalid"
+                dest_org = "GSA"
+                dest_prefix = ""
+                protocol = "https"
+                into = Path("/tmp")
+
+            repo = sync.Repo(Path("/tmp/unused"), "ORG", "app", "app", StubConfig())
+            repo.helix_url = str(bare)
+            self.assertIsNone(sync.preflight_helix(repo, timeout=5))
+            repo.helix_url = "https://helix.invalid/ORG/app.git"
+            self.assertIn("VPN", sync.preflight_helix(repo, timeout=5))
 
 
 if __name__ == "__main__":

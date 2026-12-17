@@ -1,10 +1,12 @@
-# Shared by install.sh and update.sh. Not meant to be run directly.
+# Shared by install.sh, update.sh, and helper scripts. Not meant to be run directly.
 # Settings (environment overrides):
-#   HELIX_HOST           default github.helix.gsa.gov
-#   GITHUB_DEST_ORG      default GSA
-#   HELIX_MIRROR_PREFIX  default falcon-
-#   HELIX_MIRROR_INTO    where working clones live (default ~/falcon)
-#   HELIX_MIRROR_REPOS   repos file (default ~/.config/helix-mirror/repos.txt)
+#   HELIX_HOST                default github.helix.gsa.gov
+#   GITHUB_DEST_ORG           default GSA
+#   HELIX_MIRROR_PREFIX       default falcon-
+#   HELIX_MIRROR_INTO         where working clones live (default ~/falcon)
+#   HELIX_MIRROR_REPOS        repos file (default ~/.config/helix-mirror/repos.txt)
+#   HELIX_MIRROR_DEVS_TEAM    GSA team given push access on mirrors (default falcon-devs)
+#   HELIX_MIRROR_ADMINS_TEAM  GSA team given admin access on mirrors (default falcon-admins)
 #   HELIX_MIRROR_ACCESS_REPO  private github.com repo for access-request issues
 
 set -o errexit
@@ -16,6 +18,8 @@ export HELIX_HOST="${HELIX_HOST:-github.helix.gsa.gov}"
 export GITHUB_DEST_HOST="${GITHUB_DEST_HOST:-github.com}"
 export GITHUB_DEST_ORG="${GITHUB_DEST_ORG:-GSA}"
 export HELIX_MIRROR_PREFIX="${HELIX_MIRROR_PREFIX:-falcon-}"
+export HELIX_MIRROR_DEVS_TEAM="${HELIX_MIRROR_DEVS_TEAM:-falcon-devs}"
+export HELIX_MIRROR_ADMINS_TEAM="${HELIX_MIRROR_ADMINS_TEAM:-falcon-admins}"
 INTO="${HELIX_MIRROR_INTO:-$HOME/falcon}"
 REPOS_FILE="${HELIX_MIRROR_REPOS:-$HOME/.config/helix-mirror/repos.txt}"
 export HELIX_MIRROR_REPOS="$REPOS_FILE"
@@ -82,10 +86,10 @@ check_prerequisites() {
     [ "$#" -gt 0 ] || set -- "$HELIX_HOST" "$GITHUB_DEST_HOST"
     for host in "$@"; do
         if ! gh auth status --hostname "$host" >/dev/null 2>&1; then
-            die "not logged in to $host. Run:
+            die "not logged in to $host. Run both commands:
     gh auth login --hostname $host --git-protocol https --web
     gh auth setup-git --hostname $host
-then re-run this script."
+Then re-run this script. See README.md for login support."
         fi
     done
 }
@@ -93,8 +97,9 @@ then re-run this script."
 # confirm_repo_creation PENDING_FILE
 confirm_repo_creation() {
     local pending_file="$1" answer=""
-    printf '\nAbout to create %s PRIVATE repo(s) in github.com/%s (list above, "to do").\n' \
-        "$(wc -l <"$pending_file" | tr -d ' ')" "$GITHUB_DEST_ORG"
+    printf '\nAbout to create %s PRIVATE repo(s) in %s/%s and link teams %s (admin) and %s (push).\n' \
+        "$(wc -l <"$pending_file" | tr -d ' ')" "$GITHUB_DEST_HOST" "$GITHUB_DEST_ORG" \
+        "$HELIX_MIRROR_ADMINS_TEAM" "$HELIX_MIRROR_DEVS_TEAM"
     printf 'To skip any, comment its line out in %s and re-run.\n' "$REPOS_FILE"
     read -r -p 'Proceed? [y/N] ' answer || answer=""
     case "$answer" in
@@ -103,49 +108,33 @@ confirm_repo_creation() {
     esac
 }
 
-# mirror_pending_repos TMP_DIR   (sets status=1 in caller on partial failure)
+# mirror_pending_repos TMP_DIR   (sets return status 1 on partial failure)
 mirror_pending_repos() {
     local tmp="$1" rc=0
     say "Mirroring new repositories (private, Actions disabled)"
     "$KIT_DIR/mirror-helix-to-github.sh" --dest-org "$GITHUB_DEST_ORG" \
         --repos-file "$tmp/pending.txt" --conflicts-out "$tmp/conflicts.txt" || rc=1
     if [ -s "$tmp/conflicts.txt" ]; then
-        say "Requesting access to repositories that already exist in github.com/$GITHUB_DEST_ORG"
+        say "Recording repositories that already exist in $GITHUB_DEST_HOST/$GITHUB_DEST_ORG"
         python3 "$KIT_DIR/helix_repos.py" request-access --repos-file "$REPOS_FILE" \
             --conflicts "$tmp/conflicts.txt" || rc=1
     fi
     return "$rc"
 }
 
-# run_mirror CONFIRM(0|1)
-run_mirror() {
-    local confirm="$1" status=0 tmp
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/helix-mirror-plan.XXXXXX")"
+# sync_mirrors [--repo NAME ...]
+# Checks privacy/source of active (or --repo filtered) mirrors and fast-forwards them.
+# Never discovers new Helix repositories and never creates GSA repositories.
+sync_mirrors() {
+    local status=0 tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/helix-mirror-sync.XXXXXX")"
     trap 'rm -rf "$tmp"' RETURN
 
-    say "Finding every repository you can see on $HELIX_HOST"
-    python3 "$KIT_DIR/helix_repos.py" discover --repos-file "$REPOS_FILE"
-
-    say "Checking destinations in github.com/$GITHUB_DEST_ORG"
+    say "Checking mirrors in $GITHUB_DEST_HOST/$GITHUB_DEST_ORG"
     python3 "$KIT_DIR/helix_repos.py" plan --repos-file "$REPOS_FILE" \
-        --pending-out "$tmp/pending.txt" || status=1
-
-    if [ -s "$tmp/pending.txt" ]; then
-        if [ "$confirm" -eq 1 ] && ! confirm_repo_creation "$tmp/pending.txt"; then
-            return 1
-        fi
-        mirror_pending_repos "$tmp" || status=1
-    fi
-
-    say "Re-checking privacy of every mirror"
-    python3 "$KIT_DIR/helix_repos.py" plan --repos-file "$REPOS_FILE" \
-        --mirrored-out "$tmp/mirrored.txt" >/dev/null 2>"$tmp/plan.log" || {
-            status=1; grep UNSAFE "$tmp/plan.log" >&2 || true; }
+        --mirrored-out "$tmp/mirrored.txt" "$@" || status=1
 
     if [ -s "$tmp/mirrored.txt" ]; then
-        say "Guarding mirrors you administer against PR merges on GitHub"
-        python3 "$KIT_DIR/helix_repos.py" protect --repos-file "$REPOS_FILE" --all --yes || status=1
-
         say "Updating working clones in $INTO and fast-forwarding mirrors from Helix"
         python3 "$KIT_DIR/sync-helix-gsa.py" pull --repos-file "$tmp/mirrored.txt" \
             --dest-org "$GITHUB_DEST_ORG" --into "$INTO" || status=1
@@ -157,5 +146,47 @@ run_mirror() {
     else
         echo "Finished with problems (see messages above). Fix them and re-run; finished work is skipped."
     fi
+    return "$status"
+}
+
+# create_and_sync_mirrors CONFIRM(0|1) [--repo NAME ...]
+# Admin workflow: creates pending mirrors, attaches teams, applies merge guard, and syncs.
+create_and_sync_mirrors() {
+    local confirm="$1" status=0 tmp spec dest
+    local created_args=()
+    shift
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/helix-mirror-create.XXXXXX")"
+    trap 'rm -rf "$tmp"' RETURN
+
+    say "Checking destinations in $GITHUB_DEST_HOST/$GITHUB_DEST_ORG (admin mirror creation)"
+    python3 "$KIT_DIR/helix_repos.py" plan --create --repos-file "$REPOS_FILE" \
+        --pending-out "$tmp/pending.txt" "$@" || status=1
+
+    if [ -s "$tmp/pending.txt" ]; then
+        if [ "$confirm" -eq 1 ] && ! confirm_repo_creation "$tmp/pending.txt"; then
+            return 1
+        fi
+        mirror_pending_repos "$tmp" || status=1
+        while IFS= read -r spec || [ -n "$spec" ]; do
+            [ -n "$spec" ] || continue
+            if [ -s "$tmp/conflicts.txt" ] && grep -Fqx "$spec" "$tmp/conflicts.txt"; then
+                continue
+            fi
+            dest="${spec#*=}"
+            created_args+=(--repo "$dest")
+        done < "$tmp/pending.txt"
+
+        if [ "${#created_args[@]}" -gt 0 ]; then
+            say "Linking mirrors to teams $HELIX_MIRROR_ADMINS_TEAM (admin) and $HELIX_MIRROR_DEVS_TEAM (push)"
+            python3 "$KIT_DIR/helix_repos.py" attach-teams --repos-file "$REPOS_FILE" \
+                --yes "${created_args[@]}" || status=1
+
+            say "Guarding mirrors against PR merges on GitHub"
+            python3 "$KIT_DIR/helix_repos.py" protect --repos-file "$REPOS_FILE" \
+                --yes "${created_args[@]}" || status=1
+        fi
+    fi
+
+    sync_mirrors "$@" || status=1
     return "$status"
 }
