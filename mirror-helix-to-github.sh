@@ -44,22 +44,20 @@
 # Exit status is non-zero if any repository failed. Per-repo logs are written
 # to <workdir>/logs/<dest>.log and a summary is printed at the end.
 
-set -o errexit
-set -o nounset
-set -o pipefail
+source "$(dirname "$0")/common.sh"
 
 umask 0077
 
 # Never die silently: report where an unexpected non-zero status came from.
 trap 'status=$?; printf "ERROR: unexpected failure at %s line %s (status %s)\n" "${BASH_SOURCE[0]}" "$LINENO" "$status" >&2' ERR
 
-SOURCE_HOST="${HELIX_HOST:-github.helix.gsa.gov}"
+SOURCE_HOST="$HELIX_HOST"
 SOURCE_ORG="${HELIX_ORG:-}"
 PROTOCOL="https"
 ALLOW_PROMPT=0
 SKIP_PREFLIGHT=0
-DEST_ORG="${GITHUB_DEST_ORG:-GSA}"
-DEST_HOST="${GITHUB_DEST_HOST:-github.com}"
+DEST_ORG="$GITHUB_DEST_ORG"
+DEST_HOST="$GITHUB_DEST_HOST"
 DEST_PREFIX=""
 WORKDIR=""
 KEEP=0
@@ -70,33 +68,8 @@ ALLOW_NONEMPTY=0
 CONFLICTS_OUT=""
 REPO_ARGS=()
 
-die() {
-    printf 'ERROR: %s\n' "$*" >&2
-    exit 2
-}
-
-log() {
-    printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
-}
-
-usage() {
-    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
-}
-
-read_repos_file() {
-    local file="$1" line
-    [ -r "$file" ] || die "cannot read repos file: $file"
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%%#*}"
-        line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-        if [ -n "$line" ]; then
-            REPO_ARGS+=("$line")
-        fi
-    done < "$file"
-    # A trailing comment or blank line must not leave a non-zero status here,
-    # or errexit would abort the whole script without printing anything.
-    return 0
-}
+log() { ts_log "$@"; }
+usage() { show_help "$0"; }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -186,14 +159,7 @@ fi
 SUMMARY=()
 FAILED_COUNT=0
 
-source_url() {
-    # $1 = org, $2 = repo
-    if [ "$PROTOCOL" = "ssh" ]; then
-        printf 'git@%s:%s/%s.git' "$SOURCE_HOST" "$1" "$2"
-    else
-        printf 'https://%s/%s/%s.git' "$SOURCE_HOST" "$1" "$2"
-    fi
-}
+source_url() { format_source_url "$PROTOCOL" "$SOURCE_HOST" "$1" "$2"; }
 
 preflight() {
     # Distinguish "no network route" from "not authenticated" from "wrong name"
@@ -237,6 +203,20 @@ preflight() {
     esac
 }
 
+preflight_destination() {
+    local dest_login
+    log "preflight   : checking $DEST_HOST login"
+    if ! dest_login="$(GH_HOST="$DEST_HOST" gh api user --jq .login 2>&1)"; then
+        printf 'gh said:\n\n%s\n\n' "$dest_login" >&2
+        die "not authenticated to $DEST_HOST. Run 'gh auth login --hostname $DEST_HOST'. Nothing was cloned."
+    fi
+    log "preflight   : $DEST_HOST authenticated as $dest_login"
+    if ! GH_HOST="$DEST_HOST" gh api "orgs/$DEST_ORG" --jq .login >/dev/null 2>&1; then
+        die "account $dest_login cannot see organization $DEST_ORG on $DEST_HOST. Confirm membership and that the token has the 'read:org' scope."
+    fi
+    log "preflight   : $DEST_ORG visible to $dest_login"
+}
+
 if [ "$SKIP_PREFLIGHT" -eq 0 ]; then
     preflight_spec="${REPO_ARGS[0]%%=*}"
     case "$preflight_spec" in
@@ -244,19 +224,8 @@ if [ "$SKIP_PREFLIGHT" -eq 0 ]; then
         *) preflight_spec="$SOURCE_ORG/$preflight_spec" ;;
     esac
     preflight "$preflight_spec"
-
-    # Check the destination too, before spending time on large clones.
     if [ "$DRY_RUN" -eq 0 ]; then
-        log "preflight   : checking $DEST_HOST login"
-        if ! dest_login="$(GH_HOST="$DEST_HOST" gh api user --jq .login 2>&1)"; then
-            printf 'gh said:\n\n%s\n\n' "$dest_login" >&2
-            die "not authenticated to $DEST_HOST. Run 'gh auth login --hostname $DEST_HOST'. Nothing was cloned."
-        fi
-        log "preflight   : $DEST_HOST authenticated as $dest_login"
-        if ! GH_HOST="$DEST_HOST" gh api "orgs/$DEST_ORG" --jq .login >/dev/null 2>&1; then
-            die "account $dest_login cannot see organization $DEST_ORG on $DEST_HOST. Confirm membership and that the token has the 'read:org' scope."
-        fi
-        log "preflight   : $DEST_ORG visible to $dest_login"
+        preflight_destination
     fi
 fi
 
@@ -387,32 +356,140 @@ push_in_batches() {
     return 0
 }
 
-for spec in "${REPO_ARGS[@]}"; do
-    source_path="${spec%%=*}"
-    dest_name="${spec#*=}"
-    if [ "$dest_name" = "$spec" ]; then
-        dest_name=""
+repo_failed() {
+    log "    FAILED: $1 (log: $repo_log)"
+    SUMMARY+=("FAIL  $src_org/$src_repo -> $dest_full  ($1)")
+    FAILED_COUNT=$((FAILED_COUNT + 1))
+}
+
+log_tail() {
+    log "    $1:"
+    sed 's/^/        /' "$repo_log" | tail -15
+}
+
+sync_source_mirror() {
+    local src_head_out src_head
+    if [ -d "$mirror_dir" ]; then
+        log "    reusing existing clone $mirror_dir; refreshing from source"
+        if ! { git --git-dir="$mirror_dir" remote set-url origin "$src_url" &&
+               git --git-dir="$mirror_dir" remote update --prune origin; } >>"$repo_log" 2>&1; then
+            log_tail "git fetch output"
+            repo_failed "refreshing retained clone from source failed"
+            return 1
+        fi
+        if ! src_head_out="$(git ls-remote --symref "$src_url" HEAD 2>>"$repo_log")"; then
+            repo_failed "reading source default branch failed"
+            return 1
+        fi
+        src_head="$(printf '%s\n' "$src_head_out" | awk '/^ref:/ {print $2; exit}')"
+        if [ -n "$src_head" ]; then
+            git --git-dir="$mirror_dir" symbolic-ref HEAD "$src_head" >>"$repo_log" 2>&1 || true
+        fi
+        return 0
     fi
 
-    case "$source_path" in
-        */*/*) log "SKIP $spec: too many path segments"; SUMMARY+=("FAIL  $spec  (bad spec)"); FAILED_COUNT=$((FAILED_COUNT + 1)); continue ;;
-        */*) src_org="${source_path%%/*}"; src_repo="${source_path##*/}" ;;
-        *)
-            if [ -z "$SOURCE_ORG" ]; then
-                log "SKIP $spec: bare name needs --source-org"
-                SUMMARY+=("FAIL  $spec  (no source org)")
-                FAILED_COUNT=$((FAILED_COUNT + 1))
-                continue
-            fi
-            src_org="$SOURCE_ORG"; src_repo="$source_path" ;;
+    log "    cloning $src_url"
+    if ! git clone --mirror "$src_url" "$mirror_dir" >>"$repo_log" 2>&1; then
+        log_tail "git clone output"
+        rm -rf "$mirror_dir"
+        repo_failed "clone failed"
+        return 1
+    fi
+    return 0
+}
+
+prune_pull_refs() {
+    # Note: git's for-each-ref glob does not cross '/', so use the prefix form.
+    local pull_refs
+    pull_refs="$(git for-each-ref --format='%(refname)' 'refs/pull' | wc -l | tr -d ' ')"
+    [ "$pull_refs" != "0" ] || return 0
+    log "    pruning $pull_refs read-only refs/pull ref(s)"
+    git for-each-ref --format='delete %(refname)' 'refs/pull' | git update-ref --stdin
+    git gc --prune=now --quiet >>"$repo_log" 2>&1 || true
+}
+
+check_existing_destination() {
+    local existing_refs source_status=0 other_source sid
+    if ! existing_refs="$(remote_ref_count "$dest_url")"; then
+        repo_failed "could not list destination refs; refusing to push"
+        return 1
+    fi
+    sid="$(source_id "$src_org" "$src_repo")"
+    other_source="$(destination_source_conflict "$sid" "$dest_url")" || source_status=$?
+    if [ "$source_status" -eq 1 ]; then
+        repo_failed "SOURCE MISMATCH: $dest_full is the mirror of ${other_source% }, not of $sid; use a different destination name"
+        return 1
+    elif [ "$source_status" -ne 0 ]; then
+        repo_failed "could not read the recorded source of $dest_full ($other_source); refusing to push"
+        return 1
+    fi
+    if [ "$existing_refs" != "0" ] && [ "$ALLOW_NONEMPTY" -eq 0 ]; then
+        repo_failed "destination already has $existing_refs ref(s); use --allow-nonempty"
+        return 1
+    fi
+    return 0
+}
+
+create_private_destination() {
+    local create_out
+    log "    creating private repo $dest_full"
+    if create_out="$(GH_HOST="$DEST_HOST" gh repo create "$dest_full" --private 2>&1)"; then
+        printf '%s\n' "$create_out" >>"$repo_log"
+        return 0
+    fi
+    printf '%s\n' "$create_out" >>"$repo_log"
+    if printf '%s' "$create_out" | grep -qi 'already exists'; then
+        log "    NO ACCESS: $dest_full already exists but your account cannot see it"
+        if [ -n "$CONFLICTS_OUT" ]; then
+            printf '%s/%s=%s\n' "$src_org" "$src_repo" "$dest_name" >>"$CONFLICTS_OUT"
+            SUMMARY+=("NOACC $src_org/$src_repo -> $dest_full  (exists; you need access)")
+        else
+            repo_failed "name taken: $dest_full exists but you have no access; ask its admin to add you"
+        fi
+        return 1
+    fi
+    log "    gh repo create output:"
+    printf '%s\n' "$create_out" | sed 's/^/        /' | tail -10
+    repo_failed "gh repo create failed (token may lack org repo-creation rights)"
+    return 1
+}
+
+ensure_destination_repo() {
+    if GH_HOST="$DEST_HOST" gh repo view "$dest_full" >>"$repo_log" 2>&1; then
+        log "    destination exists"
+        check_existing_destination
+        return $?
+    fi
+    create_private_destination
+}
+
+push_all_refs() {
+    if [ "$BATCH_SIZE" -gt 0 ]; then
+        push_in_batches "$dest_url" "$BATCH_SIZE"
+        return $?
+    fi
+    if destination_private && git push --mirror "$dest_url" >>"$repo_log" 2>&1; then
+        return 0
+    fi
+    log_tail "single mirror push failed"
+    log "    retrying in batches of 50"
+    push_in_batches "$dest_url" 50
+}
+
+mirror_one_spec() {
+    local spec="$1" spec_rc=0 branches tags size_kb default_branch big_blobs submodule_urls
+    local push_ok=0 expected_refs pushed
+
+    parse_repo_spec "$spec" "$SOURCE_ORG" "$DEST_PREFIX" || spec_rc=$?
+    case "$spec_rc" in
+        1) log "SKIP $spec: too many path segments"; SUMMARY+=("FAIL  $spec  (bad spec)"); FAILED_COUNT=$((FAILED_COUNT + 1)); return 0 ;;
+        2) log "SKIP $spec: bare name needs --source-org"; SUMMARY+=("FAIL  $spec  (no source org)"); FAILED_COUNT=$((FAILED_COUNT + 1)); return 0 ;;
     esac
-    src_repo="${src_repo%.git}"
-    if [ -z "$dest_name" ]; then
-        dest_name="$src_repo"
-    fi
-    dest_name="${DEST_PREFIX}${dest_name}"
-    dest_full="$DEST_ORG/$dest_name"
 
+    src_org="$SPEC_ORG"
+    src_repo="$SPEC_REPO"
+    dest_name="$SPEC_DEST"
+    dest_full="$DEST_ORG/$dest_name"
     src_url="$(source_url "$src_org" "$src_repo")"
     dest_url="https://$DEST_HOST/$dest_full.git"
     mirror_dir="$WORKDIR/$src_org--$src_repo.git"
@@ -420,61 +497,14 @@ for spec in "${REPO_ARGS[@]}"; do
 
     log "=== $src_org/$src_repo -> $dest_full"
 
-    repo_failed() {
-        log "    FAILED: $1 (log: $repo_log)"
-        SUMMARY+=("FAIL  $src_org/$src_repo -> $dest_full  ($1)")
-        FAILED_COUNT=$((FAILED_COUNT + 1))
-    }
-
-    # 1. Mirror clone from the VPN-side host.
-    if [ -d "$mirror_dir" ]; then
-        log "    reusing existing clone $mirror_dir; refreshing from source"
-        if ! { git --git-dir="$mirror_dir" remote set-url origin "$src_url" &&
-               git --git-dir="$mirror_dir" remote update --prune origin; } >>"$repo_log" 2>&1; then
-            log "    git fetch output:"
-            sed 's/^/        /' "$repo_log" | tail -15
-            repo_failed "refreshing retained clone from source failed"
-            continue
-        fi
-        # remote update does not move a mirror's symbolic HEAD, so follow the
-        # source's current default branch explicitly.
-        if ! src_head_out="$(git ls-remote --symref "$src_url" HEAD 2>>"$repo_log")"; then
-            repo_failed "reading source default branch failed"
-            continue
-        fi
-        src_head="$(printf '%s\n' "$src_head_out" | awk '/^ref:/ {print $2; exit}')"
-        if [ -n "$src_head" ]; then
-            git --git-dir="$mirror_dir" symbolic-ref HEAD "$src_head" >>"$repo_log" 2>&1 || true
-        fi
-    else
-        log "    cloning $src_url"
-        if ! git clone --mirror "$src_url" "$mirror_dir" >>"$repo_log" 2>&1; then
-            # Show the reason inline; a log path alone is not a diagnosis.
-            log "    git clone output:"
-            sed 's/^/        /' "$repo_log" | tail -15
-            rm -rf "$mirror_dir"
-            repo_failed "clone failed"
-            continue
-        fi
-    fi
-
+    sync_source_mirror || return 0
     cd "$mirror_dir"
 
-    # 2. Drop refs GitHub.com refuses on push (GHE pull-request refs).
-    # Note the pattern: git's for-each-ref glob does not cross '/', so
-    # 'refs/pull/*' matches nothing. Use the prefix form instead.
-    pull_refs="$(git for-each-ref --format='%(refname)' 'refs/pull' | wc -l | tr -d ' ')"
-    if [ "$pull_refs" != "0" ]; then
-        log "    pruning $pull_refs read-only refs/pull ref(s)"
-        git for-each-ref --format='delete %(refname)' 'refs/pull' | git update-ref --stdin
-        git gc --prune=now --quiet >>"$repo_log" 2>&1 || true
-    fi
+    prune_pull_refs
 
     branches="$(git for-each-ref --format='%(refname)' refs/heads | wc -l | tr -d ' ')"
     tags="$(git for-each-ref --format='%(refname)' refs/tags | wc -l | tr -d ' ')"
     size_kb="$(du -sk . | awk '{print $1}')"
-    # The source's default branch. A mirror push does not carry this over, so
-    # the destination would otherwise show whatever the org default is.
     default_branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
     if [ -n "$default_branch" ]; then
         log "    refs: $branches branch(es), $tags tag(s); on-disk $((size_kb / 1024)) MB; default $default_branch"
@@ -482,19 +512,13 @@ for spec in "${REPO_ARGS[@]}"; do
         log "    refs: $branches branch(es), $tags tag(s); on-disk $((size_kb / 1024)) MB; default branch undetermined"
     fi
 
-    # 3. Large-file gate.
     if ! big_blobs="$(audit_blob_sizes)"; then
-        {
-            echo "blobs over ${MAX_BLOB_MB}MB:"
-            printf '%s\n' "$big_blobs"
-        } | tee -a "$repo_log"
+        { echo "blobs over ${MAX_BLOB_MB}MB:"; printf '%s\n' "$big_blobs"; } | tee -a "$repo_log"
         repo_failed "blob over ${MAX_BLOB_MB}MB"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
     log "    large-file check: no blob over ${MAX_BLOB_MB}MB"
 
-    # 4. Submodule URL audit (reported, never auto-rewritten).
     submodule_urls="$(audit_submodules)"
     if [ -n "$submodule_urls" ]; then
         log "    submodule URLs found (review before relying on this mirror):"
@@ -505,116 +529,41 @@ for spec in "${REPO_ARGS[@]}"; do
 
     if [ "$DRY_RUN" -eq 1 ]; then
         SUMMARY+=("DRY   $src_org/$src_repo -> $dest_full  ($branches branches, $tags tags)")
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
 
-    # 5. Create the private destination if it does not exist.
-    # GH_HOST pins gh to the destination host now that two hosts are logged in.
-    if GH_HOST="$DEST_HOST" gh repo view "$dest_full" >>"$repo_log" 2>&1; then
-        log "    destination exists"
-        if ! existing_refs="$(remote_ref_count "$dest_url")"; then
-            repo_failed "could not list destination refs; refusing to push"
-            cd "$WORKDIR"
-            continue
-        fi
-        source_status=0
-        other_source="$(destination_source_conflict "$(source_id "$src_org" "$src_repo")" "$dest_url")" || source_status=$?
-        if [ "$source_status" -eq 1 ]; then
-            repo_failed "SOURCE MISMATCH: $dest_full is the mirror of ${other_source% }, not of $(source_id "$src_org" "$src_repo"); use a different destination name"
-            cd "$WORKDIR"
-            continue
-        elif [ "$source_status" -ne 0 ]; then
-            repo_failed "could not read the recorded source of $dest_full ($other_source); refusing to push"
-            cd "$WORKDIR"
-            continue
-        fi
-        if [ "$existing_refs" != "0" ] && [ "$ALLOW_NONEMPTY" -eq 0 ]; then
-            repo_failed "destination already has $existing_refs ref(s); use --allow-nonempty"
-            cd "$WORKDIR"
-            continue
-        fi
-    else
-        log "    creating private repo $dest_full"
-        create_out="$(GH_HOST="$DEST_HOST" gh repo create "$dest_full" --private 2>&1)" || {
-            printf '%s\n' "$create_out" >>"$repo_log"
-            # The lookup above said "not found", yet the name is taken: the
-            # repository exists but this account has no access to it.
-            if printf '%s' "$create_out" | grep -qi 'already exists'; then
-                log "    NO ACCESS: $dest_full already exists but your account cannot see it"
-                if [ -n "$CONFLICTS_OUT" ]; then
-                    printf '%s/%s=%s\n' "$src_org" "$src_repo" "$dest_name" >>"$CONFLICTS_OUT"
-                    SUMMARY+=("NOACC $src_org/$src_repo -> $dest_full  (exists; you need access)")
-                else
-                    repo_failed "name taken: $dest_full exists but you have no access; ask its admin to add you"
-                fi
-            else
-                log "    gh repo create output:"
-                printf '%s\n' "$create_out" | sed 's/^/        /' | tail -10
-                repo_failed "gh repo create failed (token may lack org repo-creation rights)"
-            fi
-            cd "$WORKDIR"
-            continue
-        }
-        printf '%s\n' "$create_out" >>"$repo_log"
-    fi
+    ensure_destination_repo || return 0
 
-    # Never push unless the destination is confirmed private, Pages-free and
-    # has Actions disabled. Visibility is rechecked immediately before pushing.
     if ! destination_private; then
         repo_failed "destination is not confirmed private; refusing to push"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
     if ! disable_destination_actions; then
         repo_failed "could not disable GitHub Actions on destination; refusing to push"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
-
     if ! record_source "$(source_id "$src_org" "$src_repo")" >>"$repo_log" 2>&1; then
         repo_failed "could not record the Helix source on the mirror"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
 
-    # 6. Push every ref. One push is fastest; batching is the fallback for
-    # repos with very many refs or a pack too large for a single request.
-    push_ok=0
-    if [ "$BATCH_SIZE" -gt 0 ]; then
-        if push_in_batches "$dest_url" "$BATCH_SIZE"; then
-            push_ok=1
-        fi
-    elif destination_private && git push --mirror "$dest_url" >>"$repo_log" 2>&1; then
+    if push_all_refs; then
         push_ok=1
-    else
-        log "    single mirror push failed:"
-        sed 's/^/        /' "$repo_log" | tail -15
-        log "    retrying in batches of 50"
-        if push_in_batches "$dest_url" 50; then
-            push_ok=1
-        fi
     fi
-    # Any push attempt may have transferred refs, so confirm privacy again.
     if ! destination_private; then
         repo_failed "DESTINATION IS NOT CONFIRMED PRIVATE AFTER PUSH; make it private or delete it now"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
     if [ "$push_ok" -ne 1 ]; then
         repo_failed "push failed"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
 
-    # 7. Verify the destination holds exactly the refs we sent, then set the
-    # default branch, which --mirror does not transfer.
     expected_refs=$((branches + tags))
     pushed="$(remote_ref_count "$dest_url")" || pushed="unreadable"
     if [ "$pushed" != "$expected_refs" ]; then
         repo_failed "ref count mismatch: sent $expected_refs, destination reports $pushed"
-        cd "$WORKDIR"
-        continue
+        return 0
     fi
     log "    verified $pushed ref(s) on destination"
 
@@ -628,6 +577,10 @@ for spec in "${REPO_ARGS[@]}"; do
     fi
 
     SUMMARY+=("OK    $src_org/$src_repo -> $dest_full  ($branches branches, $tags tags)")
+}
+
+for spec in "${REPO_ARGS[@]}"; do
+    mirror_one_spec "$spec"
     cd "$WORKDIR"
 done
 

@@ -653,6 +653,48 @@ class EndToEndTests(unittest.TestCase):
         wrapper.unlink()
         self.assertEqual(self.git("--git-dir", str(gsa), "for-each-ref"), before)
 
+    def test_verify_mirror_matches_annotated_tags_and_detects_drift(self):
+        work = self.helix_repo("orgA", "app")
+        self.git("tag", "-a", "v1.0", "-m", "release 1.0", cwd=work)
+        self.git("push", "-q", "origin", "refs/tags/v1.0", cwd=work)
+        self.assertEqual(self.run_kit("install.sh", "--yes").returncode, 0)
+
+        repos_file = self.root / "home" / ".config" / "helix-mirror" / "repos.txt"
+        ok = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
+                          "--dest-org", "GSA", "--repos-file", str(repos_file))
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("identical tips", ok.stdout)
+
+        # Bare name without --source-org is rejected with usage status 2.
+        bad = self.run_kit("verify-mirror.sh", "--source-host", "localhost", "app")
+        self.assertEqual(bad.returncode, 2, bad.stdout)
+
+        # Advance Helix without syncing GSA: verify-mirror reports DIFF and exits 1.
+        self.helix_repo("orgA", "app", commits=1)
+        diff = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
+                            "--dest-org", "GSA", "--repos-file", str(repos_file))
+        self.assertEqual(diff.returncode, 1, diff.stdout)
+        self.assertIn("DIFF", diff.stdout)
+
+    def test_wrapper_scripts_request_access_and_help(self):
+        self.helix_repo("orgA", "taken")
+        (self.root / "hidden").mkdir()
+        (self.root / "hidden" / "falcon-taken").touch()
+        self.assertEqual(self.run_kit("install.sh", "--yes").returncode, 0)
+
+        req = self.run_kit("request-access.sh")
+        self.assertEqual(req.returncode, 0, req.stdout)
+        self.assertIn("ACCESS NEEDED", req.stdout)
+        self.assertEqual(self.run_kit("request-access.sh", "--unknown").returncode, 2)
+
+        for script in ("install.sh", "update.sh", "request-access.sh",
+                       "grant-access.sh", "protect-mirrors.sh",
+                       "mirror-helix-to-github.sh", "verify-mirror.sh"):
+            help_run = self.run_kit(script, "--help")
+            self.assertEqual(help_run.returncode, 0, f"{script}: {help_run.stdout}")
+            self.assertIn("Usage", help_run.stdout, script)
+            self.assertNotIn('source "$(dirname', help_run.stdout, script)
+
 
 if __name__ == "__main__":
     unittest.main()

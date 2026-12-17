@@ -891,6 +891,7 @@ class PromoteAndLandTests(CommandLineTests):
                 title=flag("--title"),
                 body=flag("--body") or "",
             )
+            pr["isDraft"] = "--draft" in args
             return 0, pr["url"]
 
         if args[:2] == ["pr", "merge"]:
@@ -1125,6 +1126,86 @@ class PromoteAndLandTests(CommandLineTests):
         self.assertEqual(code, 0, output)
         self.assertEqual(self.prs[("helix.invalid", "ORG/app")][0]["state"], "OPEN")
         self.assertEqual(self.gsa_tip(), before_gsa_master)
+
+    def test_promote_supports_draft_and_title_body_overrides(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/draft", "d.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/draft", title="Orig", body="OrigBody")
+
+        code, stdout, stderr = self.invoke_streams(
+            "promote", "--gsa-pr", str(gsa_pr["number"]),
+            "--title", "Custom Title", "--body", "Custom Body", "--draft", "--json",
+        )
+        self.assertEqual(code, 0, stderr)
+        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
+        self.assertEqual(helix_pr["title"], "Custom Title")
+        self.assertEqual(helix_pr["body"], "Custom Body")
+        self.assertTrue(helix_pr["isDraft"])
+
+    def test_land_by_helix_pr_discovers_open_gsa_pr(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/by-helix", "h.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/by-helix")
+        _, stdout, _ = self.invoke_streams("promote", "--gsa-pr", str(gsa_pr["number"]), "--json")
+        helix_pr_num = json.loads(stdout)[0]["helix_pr"]
+
+        code, stdout, stderr = self.invoke_streams("land", "--helix-pr", str(helix_pr_num), "--json")
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["gsa_pr"], gsa_pr["number"])
+        self.assertEqual(payload["gsa_pr_resolution"], "merged")
+        self.assertEqual(gsa_pr["state"], "MERGED")
+
+    def test_land_rebase_aligns_gsa_branch_so_gsa_pr_becomes_merged(self):
+        self.invoke("status")
+        self.commit_upstream("advance master before rebase")
+        self.invoke("pull")
+        self.push_feature_to_gsa("feat/rebase-flow", "r.txt", "r1\n")
+        self.commit_upstream("concurrent master commit")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/rebase-flow")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+
+        code, stdout, stderr = self.invoke_streams(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--rebase", "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)[0]
+        self.assertEqual(payload["gsa_pr_resolution"], "merged")
+        self.assertEqual(gsa_pr["state"], "MERGED")
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+
+    def test_land_refuses_closed_unmerged_helix_pr(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/closed-helix", "c.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/closed-helix")
+        self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))
+        helix_pr = self.prs[("helix.invalid", "ORG/app")][0]
+        helix_pr["state"] = "CLOSED"
+
+        code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
+        self.assertEqual(code, 1, output)
+        self.assertIn("no open or merged Helix PR found", output)
+
+        code, output = self.invoke(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--helix-pr", str(helix_pr["number"])
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("CLOSED without merging", output)
+        self.assertEqual(gsa_pr["state"], "OPEN")
+
+    def test_land_records_already_closed_gsa_pr(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/closed-gsa", "c.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/closed-gsa")
+        _, stdout, _ = self.invoke_streams("promote", "--gsa-pr", str(gsa_pr["number"]), "--json")
+        helix_pr_num = json.loads(stdout)[0]["helix_pr"]
+        gsa_pr["state"] = "CLOSED"
+
+        code, stdout, stderr = self.invoke_streams(
+            "land", "--gsa-pr", str(gsa_pr["number"]), "--helix-pr", str(helix_pr_num), "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(stdout)[0]["gsa_pr_resolution"], "already-closed")
 
 
 class LockTests(unittest.TestCase):

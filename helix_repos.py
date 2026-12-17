@@ -39,6 +39,7 @@ to treat a destination as the mirror of a different Helix repository.
 """
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -46,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 NAME = r"[A-Za-z0-9._-]+"
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$")
@@ -68,8 +70,40 @@ FILE_HEADER = """\
 """
 
 
+class SpecEntry(NamedTuple):
+    org: str
+    repo: str
+    dest: str
+    excluded: bool
+
+    @property
+    def spec(self):
+        return f"{self.org}/{self.repo}={self.dest}"
+
+
+@dataclass(frozen=True)
+class MirrorTarget:
+    host: str
+    org: str
+    prefix: str = ""
+    source_host: str = ""
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(
+            host=args.dest_host,
+            org=args.dest_org,
+            prefix=args.prefix,
+            source_host=args.source_host,
+        )
+
+
 def log(message):
     print(message, file=sys.stderr, flush=True)
+
+
+def last_error_line(err, default="request failed"):
+    return err.splitlines()[-1] if err else default
 
 
 def run(command, env_host=None):
@@ -85,17 +119,17 @@ def run(command, env_host=None):
 
 
 def read_specs(path):
-    """Return [(src_org, src_repo, dest, excluded)] for every spec line."""
-    entries = []
+    """Return [SpecEntry(src_org, src_repo, dest, excluded)] for every spec line."""
     if not path.exists():
-        return entries
+        return []
+    entries = []
     for line in path.read_text(encoding="utf-8").splitlines():
         match = SPEC_RE.match(line)
         if not match:
             continue
         spec = line.strip().lstrip("#").strip()
         dest = spec.split("=", 1)[1]
-        entries.append((match.group(2), match.group(3), dest, bool(match.group(1))))
+        entries.append(SpecEntry(match.group(2), match.group(3), dest, bool(match.group(1))))
     return entries
 
 
@@ -123,12 +157,20 @@ def parse_recorded_sources(ls_remote_output):
 
 
 def mismatch_message(dest_org, dest, recorded, source, prefix):
-    org, repo = source[1], source[2]
+    _, org, repo = source
     return (
         f"SOURCE MISMATCH: {dest_org}/{dest} is the mirror of {', '.join(sorted(recorded))}, "
         f"not of {source_id(*source)}; nothing will be synced into it. Change this repository's "
         f"destination in the repos file to an unused name such as {qualified_name(prefix, org, repo)}"
     )
+
+
+def _choose_unused_dest(base, used):
+    dest, suffix = base, 2
+    while dest.lower() in used:
+        dest, suffix = f"{base}-{suffix}", suffix + 1
+    used.add(dest.lower())
+    return dest
 
 
 def assign_names(existing, discovered, prefix):
@@ -145,18 +187,13 @@ def assign_names(existing, discovered, prefix):
 
     planned = []
     for org, repo in sorted(discovered, key=lambda e: (e[0].lower(), e[1].lower())):
-        if (org.lower(), repo.lower()) in known:
+        key = (org.lower(), repo.lower())
+        if key in known:
             continue
-        known.add((org.lower(), repo.lower()))
-        if len(owners_by_name[repo.lower()]) > 1:
-            base = f"{prefix}{org}-{repo}"
-        else:
-            base = f"{prefix}{repo}"
-        dest, n = base, 2
-        while dest.lower() in used:
-            dest, n = f"{base}-{n}", n + 1
-        used.add(dest.lower())
-        planned.append((org, repo, dest))
+        known.add(key)
+        multi_owner = len(owners_by_name[repo.lower()]) > 1
+        base = qualified_name(prefix, org, repo) if multi_owner else f"{prefix}{repo}"
+        planned.append((org, repo, _choose_unused_dest(base, used)))
     return planned
 
 
@@ -198,12 +235,8 @@ def append_specs(path, planned, dest_org):
             handle.write(f"{org}/{repo}={dest}\n")
 
 
-def check_destination(dest_host, dest_org, dest, source=None, prefix=""):
-    """Return ("new"|"empty"|"mirrored", None) or (None, problem).
-
-    source is (host, org, repo) of the Helix repository this destination is meant
-    to mirror. A destination that records a different source is refused.
-    """
+def _verify_repo_metadata(dest_host, dest_org, dest):
+    """Return ("exists"|"new", None) or (None, problem)."""
     code, out, err = run(
         [
             "gh", "api", f"repos/{dest_org}/{dest}",
@@ -222,6 +255,11 @@ def check_destination(dest_host, dest_org, dest, source=None, prefix=""):
         return None, f"{dest_org}/{dest} is {visibility}, NOT private; fix it now"
     if pages != "false":
         return None, f"{dest_org}/{dest} has GitHub Pages enabled"
+    return "exists", None
+
+
+def _inspect_destination_refs(dest_host, dest_org, dest, source, prefix):
+    """Return ("mirrored"|"empty", None) or (None, problem)."""
     code, refs, err = run(
         ["git", "ls-remote", f"https://{dest_host}/{dest_org}/{dest}.git",
          "refs/heads/*", "refs/tags/*", SOURCE_REF_PREFIX + "*"]
@@ -232,9 +270,22 @@ def check_destination(dest_host, dest_org, dest, source=None, prefix=""):
     if source and recorded and source_id(*source) not in recorded:
         return None, mismatch_message(dest_org, dest, recorded, source, prefix)
     has_content = any(
-        line.partition("\t")[2].startswith(("refs/heads/", "refs/tags/")) for line in refs.splitlines()
+        line.partition("\t")[2].startswith(("refs/heads/", "refs/tags/"))
+        for line in refs.splitlines()
     )
     return ("mirrored" if has_content else "empty"), None
+
+
+def check_destination(dest_host, dest_org, dest, source=None, prefix=""):
+    """Return ("new"|"empty"|"mirrored", None) or (None, problem).
+
+    source is (host, org, repo) of the Helix repository this destination is meant
+    to mirror. A destination that records a different source is refused.
+    """
+    status, problem = _verify_repo_metadata(dest_host, dest_org, dest)
+    if problem or status == "new":
+        return status, problem
+    return _inspect_destination_refs(dest_host, dest_org, dest, source, prefix)
 
 
 def recorded_sources(dest_host, dest_org, dest):
@@ -253,7 +304,7 @@ def no_access_path(args):
 
 def read_no_access(path):
     """Return {dest.lower(): "org/repo=dest"} from the no-access file."""
-    return {dest.lower(): f"{org}/{repo}={dest}" for org, repo, dest, _ in read_specs(path)}
+    return {entry.dest.lower(): entry.spec for entry in read_specs(path)}
 
 
 def write_no_access(path, specs):
@@ -360,7 +411,7 @@ def cmd_request_access(args):
     path = no_access_path(args)
     recorded = read_no_access(path)
     if args.conflicts:
-        new = {d.lower(): f"{o}/{r}={d}" for o, r, d, _ in read_specs(Path(args.conflicts))}
+        new = {entry.dest.lower(): entry.spec for entry in read_specs(Path(args.conflicts))}
         recorded.update(new)
         write_no_access(path, recorded.values())
         specs = sorted(new.values(), key=str.lower)
@@ -434,8 +485,7 @@ def existing_access(dest_host, dest_org, repo, login):
         env_host=dest_host,
     )
     if code != 0:
-        problem = err.splitlines()[-1] if err else "request failed"
-        return None, f"cannot read existing access ({problem}); nothing changed"
+        return None, f"cannot read existing access ({last_error_line(err)}); nothing changed"
     _, _, role = out.rstrip("\n").partition("\t")
     return role.lower(), None
 
@@ -458,7 +508,7 @@ def add_collaborator(dest_host, dest_org, repo, login, permission):
         env_host=dest_host,
     )
     if code != 0:
-        problem = err.splitlines()[-1] if err else "request failed"
+        problem = last_error_line(err)
         if "403" in err:
             problem += " (GSA policy may not allow adding this account; ask a GSA org owner)"
         return None, problem
@@ -480,6 +530,29 @@ def require_org_member(dest_host, dest_org, login):
     raise SystemExit(f"ERROR: cannot verify that {login} is a member of {dest_org}: {err}")
 
 
+def require_repo_scope(args, verb):
+    if not args.repo and not args.all:
+        raise SystemExit(
+            f"ERROR: say what to {verb}: --repo NAME (repeatable), or --all for every "
+            "mirror in your repos file that you administer"
+        )
+
+
+def log_repo_list(dest_org, repos):
+    log(f"Repositories ({len(repos)}):")
+    for name in repos:
+        log(f"  {dest_org}/{name}")
+
+
+def confirm_action(prompt, verb):
+    if not sys.stdin.isatty():
+        raise SystemExit(f"ERROR: add --yes to {verb} without a prompt")
+    if input(prompt).strip().lower() not in ("y", "yes"):
+        log("Stopped. Nothing was changed.")
+        return False
+    return True
+
+
 def select_admin_mirrors(args):
     """Repos named by --repo, or (--all) every repos-file mirror, that the caller administers."""
     admin = list_admin_mirrors(args.dest_host, args.dest_org, args.prefix)
@@ -493,60 +566,63 @@ def select_admin_mirrors(args):
             else:
                 log(f"  skip    {args.dest_org}/{wanted}: not a private {args.prefix}* repository you administer")
         return repos
-    ours = {dest.lower() for _, _, dest, excluded in read_specs(Path(args.repos_file).expanduser())
-            if not excluded}
+    ours = {entry.dest.lower() for entry in read_specs(Path(args.repos_file).expanduser())
+            if not entry.excluded}
     return [name for name in admin if name.lower() in ours]
 
 
-def cmd_grant(args):
+def _resolve_grant_user(args, target):
     login = args.user
     if not login:
         if not sys.stdin.isatty():
             raise SystemExit("ERROR: give the account with --user LOGIN")
         login = input("Commercial github.com username to grant access to: ").strip().lstrip("@")
-    if not args.repo and not args.all:
-        raise SystemExit("ERROR: say what to grant: --repo NAME (repeatable), or --all for every "
-                         "mirror in your repos file that you administer")
-    if args.all and args.yes:
-        raise SystemExit("ERROR: --yes needs an explicit --repo list; --all always asks first")
-    login, display = lookup_user(args.dest_host, login)
-    if login.lower() == gh_login(args.dest_host).lower():
+    login, display = lookup_user(target.host, login)
+    if login.lower() == gh_login(target.host).lower():
         raise SystemExit("ERROR: that is your own account")
     if not args.allow_outside_collaborator:
-        require_org_member(args.dest_host, args.dest_org, login)
+        require_org_member(target.host, target.org, login)
+    return login, display
 
-    repos = select_admin_mirrors(args)
-    if not repos:
-        log(f"Nothing to grant: you do not administer any matching private {args.dest_org} mirror.")
-        log("Only a repository's admins (usually whoever mirrored it) or a GSA org owner can grant access.")
-        return 1
 
-    log(f"Repositories ({len(repos)}):")
-    for name in repos:
-        log(f"  {args.dest_org}/{name}")
-    if not args.yes:
-        if not sys.stdin.isatty():
-            raise SystemExit("ERROR: add --yes to grant without a prompt")
-        answer = input(f"Grant at least {args.permission} access on these {len(repos)} private repositories to {display}? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            log("Stopped. Nothing was changed.")
-            return 1
-
+def _apply_grants(target, repos, login, permission):
     failed = invited = already = 0
     for name in repos:
-        result, problem = add_collaborator(args.dest_host, args.dest_org, name, login, args.permission)
+        result, problem = add_collaborator(target.host, target.org, name, login, permission)
         if problem:
             failed += 1
-            log(f"  FAIL    {args.dest_org}/{name}: {problem}")
+            log(f"  FAIL    {target.org}/{name}: {problem}")
         else:
             invited += result == "invited"
             already += result == "already"
-            log(f"  {result:<7} {args.dest_org}/{name}")
+            log(f"  {result:<7} {target.org}/{name}")
     if invited:
         log(f"{login} must accept {invited} invitation(s) at https://github.com/notifications or by email.")
     log(f"{len(repos) - failed - already} granted or invited, {already} already had this access or more, "
         f"{failed} failed")
     return 1 if failed else 0
+
+
+def cmd_grant(args):
+    if not args.user and not sys.stdin.isatty():
+        raise SystemExit("ERROR: give the account with --user LOGIN")
+    require_repo_scope(args, "grant")
+    if args.all and args.yes:
+        raise SystemExit("ERROR: --yes needs an explicit --repo list; --all always asks first")
+    target = MirrorTarget.from_args(args)
+    login, display = _resolve_grant_user(args, target)
+
+    repos = select_admin_mirrors(args)
+    if not repos:
+        log(f"Nothing to grant: you do not administer any matching private {target.org} mirror.")
+        log("Only a repository's admins (usually whoever mirrored it) or a GSA org owner can grant access.")
+        return 1
+
+    log_repo_list(target.org, repos)
+    prompt = f"Grant at least {args.permission} access on these {len(repos)} private repositories to {display}? [y/N] "
+    if not args.yes and not confirm_action(prompt, "grant"):
+        return 1
+    return _apply_grants(target, repos, login, args.permission)
 
 
 def desired_ruleset():
@@ -583,11 +659,7 @@ def ruleset_matches(current, wanted):
             and bypass(current) == bypass(wanted))
 
 
-def apply_read_only_ruleset(dest_host, dest_org, repo):
-    """Return ("created"|"updated"|"already", None) or (None, problem)."""
-    def problem_of(err):
-        return err.splitlines()[-1] if err else "request failed"
-
+def _find_existing_ruleset_id(dest_host, dest_org, repo):
     names = ", ".join(json.dumps(n) for n in (MERGE_GUARD_RULESET, *LEGACY_RULESET_NAMES))
     code, out, err = run(
         ["gh", "api", f"repos/{dest_org}/{repo}/rulesets?includes_parents=false",
@@ -595,49 +667,60 @@ def apply_read_only_ruleset(dest_host, dest_org, repo):
         env_host=dest_host,
     )
     if code != 0:
-        return None, f"cannot list rulesets ({problem_of(err)}); nothing changed"
+        return None, f"cannot list rulesets ({last_error_line(err)}); nothing changed"
     ids = out.split()
-    wanted = desired_ruleset()
-    if ids:
-        code, out, err = run(["gh", "api", f"repos/{dest_org}/{repo}/rulesets/{ids[0]}"], env_host=dest_host)
-        if code != 0:
-            return None, f"cannot read ruleset {ids[0]} ({problem_of(err)}); nothing changed"
-        try:
-            if ruleset_matches(json.loads(out), wanted):
-                return "already", None
-        except ValueError:
-            pass
-        method, path, result = "PUT", f"repos/{dest_org}/{repo}/rulesets/{ids[0]}", "updated"
-    else:
-        method, path, result = "POST", f"repos/{dest_org}/{repo}/rulesets", "created"
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as body:
-        json.dump(wanted, body)
+    return (ids[0] if ids else None), None
+
+
+def _ruleset_already_matches(dest_host, dest_org, repo, ruleset_id, wanted):
+    code, out, err = run(["gh", "api", f"repos/{dest_org}/{repo}/rulesets/{ruleset_id}"], env_host=dest_host)
+    if code != 0:
+        return None, f"cannot read ruleset {ruleset_id} ({last_error_line(err)}); nothing changed"
     try:
-        code, _, err = run(["gh", "api", "-X", method, path, "--input", body.name], env_host=dest_host)
+        return ruleset_matches(json.loads(out), wanted), None
+    except ValueError:
+        return False, None
+
+
+def _write_ruleset(dest_host, method, api_path, payload):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as body:
+        json.dump(payload, body)
+    try:
+        code, _, err = run(["gh", "api", "-X", method, api_path, "--input", body.name], env_host=dest_host)
     finally:
         os.unlink(body.name)
-    if code != 0:
-        return None, problem_of(err)
-    return result, None
+    return (None if code == 0 else last_error_line(err))
+
+
+def apply_read_only_ruleset(dest_host, dest_org, repo):
+    """Return ("created"|"updated"|"already", None) or (None, problem)."""
+    ruleset_id, problem = _find_existing_ruleset_id(dest_host, dest_org, repo)
+    if problem:
+        return None, problem
+    wanted = desired_ruleset()
+    if ruleset_id:
+        matches, problem = _ruleset_already_matches(dest_host, dest_org, repo, ruleset_id, wanted)
+        if problem:
+            return None, problem
+        if matches:
+            return "already", None
+        method, path, result = "PUT", f"repos/{dest_org}/{repo}/rulesets/{ruleset_id}", "updated"
+    else:
+        method, path, result = "POST", f"repos/{dest_org}/{repo}/rulesets", "created"
+    problem = _write_ruleset(dest_host, method, path, wanted)
+    return (None, problem) if problem else (result, None)
 
 
 def cmd_protect(args):
-    if not args.repo and not args.all:
-        raise SystemExit("ERROR: say what to protect: --repo NAME (repeatable), or --all for every "
-                         "mirror in your repos file that you administer")
+    require_repo_scope(args, "protect")
     repos = select_admin_mirrors(args)
     if not repos:
         log(f"Nothing to protect: you do not administer any matching private {args.dest_org} mirror.")
         return 0 if args.all else 1
     if not args.yes:
-        log(f"Repositories ({len(repos)}):")
-        for name in repos:
-            log(f"  {args.dest_org}/{name}")
-        if not sys.stdin.isatty():
-            raise SystemExit("ERROR: add --yes to protect without a prompt")
-        answer = input(f"Block PR merges on all branches (pushers bypass) on these {len(repos)} repositories? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            log("Stopped. Nothing was changed.")
+        log_repo_list(args.dest_org, repos)
+        prompt = f"Block PR merges on all branches (pushers bypass) on these {len(repos)} repositories? [y/N] "
+        if not confirm_action(prompt, "protect"):
             return 1
     counts = {"created": 0, "updated": 0, "already": 0}
     failed = 0
@@ -671,52 +754,65 @@ def cmd_discover(args):
     return 0
 
 
+def _write_spec_lines(path_str, specs):
+    if path_str:
+        Path(path_str).write_text("".join(f"{s}\n" for s in specs), encoding="utf-8")
+
+
+def _plan_one_entry(target, entry, no_access):
+    """Classify one active SpecEntry into ('unsafe'|'waiting'|'mirrored'|'pending', value, became_visible)."""
+    source = (target.source_host, entry.org, entry.repo)
+    state, problem = check_destination(
+        target.host, target.org, entry.dest, source=source, prefix=target.prefix
+    )
+    if problem:
+        log(f"  UNSAFE  {entry.org}/{entry.repo} -> {entry.dest}: {problem}")
+        return "unsafe", problem, False
+    became_visible = False
+    if entry.dest.lower() in no_access:
+        if state == "new":
+            log(f"  no access {entry.org}/{entry.repo} -> {target.org}/{entry.dest} (exists; waiting for access)")
+            return "waiting", entry.dest, False
+        became_visible = True
+    if state == "mirrored":
+        log(f"  ok      {entry.org}/{entry.repo} -> {target.org}/{entry.dest} (private, mirrored)")
+        return "mirrored", entry.spec, became_visible
+    log(f"  to do   {entry.org}/{entry.repo} -> {target.org}/{entry.dest} ({state})")
+    return "pending", entry.spec, became_visible
+
+
 def cmd_plan(args):
     path = Path(args.repos_file).expanduser()
-    entries = [e for e in read_specs(path) if not e[3]]
+    entries = [e for e in read_specs(path) if not e.excluded]
     if not entries:
         log(f"ERROR: no active repositories in {path}")
         return 2
+    target = MirrorTarget.from_args(args)
     no_access_file = no_access_path(args)
     no_access = read_no_access(no_access_file)
-    problems, pending, mirrored, waiting, visible_now = [], [], [], [], []
-    for org, repo, dest, _ in entries:
-        state, problem = check_destination(
-            args.dest_host, args.dest_org, dest, source=(args.source_host, org, repo), prefix=args.prefix)
-        if problem:
-            problems.append(problem)
-            log(f"  UNSAFE  {org}/{repo} -> {dest}: {problem}")
-            continue
-        if dest.lower() in no_access:
-            if state == "new":
-                waiting.append(dest)
-                log(f"  no access {org}/{repo} -> {args.dest_org}/{dest} (exists; waiting for access)")
-                continue
-            visible_now.append(dest.lower())
-        if state == "mirrored":
-            mirrored.append(f"{org}/{repo}={dest}")
-            log(f"  ok      {org}/{repo} -> {args.dest_org}/{dest} (private, mirrored)")
-        else:
-            pending.append(f"{org}/{repo}={dest}")
-            log(f"  to do   {org}/{repo} -> {args.dest_org}/{dest} ({state})")
-    if args.pending_out:
-        Path(args.pending_out).write_text("".join(f"{s}\n" for s in pending), encoding="utf-8")
-    if args.mirrored_out:
-        Path(args.mirrored_out).write_text("".join(f"{s}\n" for s in mirrored), encoding="utf-8")
+    buckets = {"unsafe": [], "waiting": [], "mirrored": [], "pending": []}
+    visible_now = []
+    for entry in entries:
+        kind, value, became_visible = _plan_one_entry(target, entry, no_access)
+        buckets[kind].append(value)
+        if became_visible:
+            visible_now.append(entry.dest.lower())
+    _write_spec_lines(args.pending_out, buckets["pending"])
+    _write_spec_lines(args.mirrored_out, buckets["mirrored"])
     if visible_now:
         write_no_access(no_access_file, [s for d, s in no_access.items() if d not in visible_now])
         log(f"Access granted since the last run: {len(visible_now)}")
-    summary = f"{len(entries)} active, {len(pending)} need a first mirror, {len(problems)} unsafe"
-    if waiting:
-        summary += f", {len(waiting)} waiting for access"
+    summary = f"{len(entries)} active, {len(buckets['pending'])} need a first mirror, {len(buckets['unsafe'])} unsafe"
+    if buckets["waiting"]:
+        summary += f", {len(buckets['waiting'])} waiting for access"
     log(summary)
-    if waiting:
+    if buckets["waiting"]:
         log("  Ask a teammate who administers them to run ./grant-access.sh for you;")
         log("  ./request-access.sh prints (and, where possible, files) the request again.")
-    return 1 if problems else 0
+    return 1 if buckets["unsafe"] else 0
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("discover", "plan", "request-access", "grant", "protect"))
     parser.add_argument("--repos-file", default=os.environ.get(
@@ -741,10 +837,21 @@ def main(argv=None):
                         help="grant: allow an account that is not a member of the destination org")
     parser.add_argument("--yes", action="store_true",
                         help="grant (needs --repo) / protect: do not ask for confirmation")
-    args = parser.parse_args(argv)
-    commands = {"discover": cmd_discover, "plan": cmd_plan,
-                "request-access": cmd_request_access, "grant": cmd_grant, "protect": cmd_protect}
-    return commands[args.command](args)
+    return parser
+
+
+COMMANDS = {
+    "discover": cmd_discover,
+    "plan": cmd_plan,
+    "request-access": cmd_request_access,
+    "grant": cmd_grant,
+    "protect": cmd_protect,
+}
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return COMMANDS[args.command](args)
 
 
 if __name__ == "__main__":
