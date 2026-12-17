@@ -11,35 +11,19 @@
 #
 # Exit status is non-zero if any repository differs.
 
-set -o errexit
-set -o nounset
-set -o pipefail
+source "$(dirname "$0")/common.sh"
 
 umask 0077
 
-SOURCE_HOST="${HELIX_HOST:-github.helix.gsa.gov}"
+SOURCE_HOST="$HELIX_HOST"
 SOURCE_ORG="${HELIX_ORG:-}"
-DEST_HOST="${GITHUB_DEST_HOST:-github.com}"
-DEST_ORG="${GITHUB_DEST_ORG:-GSA}"
+DEST_HOST="$GITHUB_DEST_HOST"
+DEST_ORG="$GITHUB_DEST_ORG"
 DEST_PREFIX=""
 PROTOCOL="https"
 REPO_ARGS=()
 
-die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
-log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"; }
-
-read_repos_file() {
-    local file="$1" line
-    [ -r "$file" ] || die "cannot read repos file: $file"
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%%#*}"
-        line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-        if [ -n "$line" ]; then
-            REPO_ARGS+=("$line")
-        fi
-    done < "$file"
-    return 0
-}
+log() { ts_log "$@"; }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -50,7 +34,7 @@ while [ "$#" -gt 0 ]; do
         --dest-prefix) DEST_PREFIX="${2:?}"; shift 2 ;;
         --protocol) PROTOCOL="${2:?}"; shift 2 ;;
         --repos-file) read_repos_file "${2:?}"; shift 2 ;;
-        -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) show_help "$0"; exit 0 ;;
         -*) die "unknown option: $1" ;;
         *) REPO_ARGS+=("$1"); shift ;;
     esac
@@ -59,56 +43,45 @@ done
 [ "${#REPO_ARGS[@]}" -gt 0 ] || die "no repositories given"
 export GIT_TERMINAL_PROMPT=0
 
-source_url() {
-    if [ "$PROTOCOL" = "ssh" ]; then
-        printf 'git@%s:%s/%s.git' "$SOURCE_HOST" "$1" "$2"
-    else
-        printf 'https://%s/%s/%s.git' "$SOURCE_HOST" "$1" "$2"
-    fi
-}
-
 # Real refs only: annotated tags also emit a peeled "^{}" line.
 tips() { git ls-remote --heads --tags "$1" | grep -v '\^{}$' | sort; }
 
-FAILED=0
-for spec in "${REPO_ARGS[@]}"; do
-    source_path="${spec%%=*}"
-    dest_name="${spec#*=}"
-    if [ "$dest_name" = "$spec" ]; then
-        dest_name=""
-    fi
-    case "$source_path" in
-        */*) src_org="${source_path%%/*}"; src_repo="${source_path##*/}" ;;
-        *) src_org="$SOURCE_ORG"; src_repo="$source_path" ;;
+verify_one_spec() {
+    local spec="$1" spec_rc=0 src_url dest_url src_tips dest_tips ref_count
+    parse_repo_spec "$spec" "$SOURCE_ORG" "$DEST_PREFIX" || spec_rc=$?
+    case "$spec_rc" in
+        1) die "too many path segments: $spec" ;;
+        2) die "bare name '$spec' needs --source-org" ;;
     esac
-    src_repo="${src_repo%.git}"
-    [ -n "$src_org" ] || die "bare name '$spec' needs --source-org"
-    if [ -z "$dest_name" ]; then
-        dest_name="$src_repo"
-    fi
-    dest_name="${DEST_PREFIX}${dest_name}"
 
-    src_url="$(source_url "$src_org" "$src_repo")"
-    dest_url="https://$DEST_HOST/$DEST_ORG/$dest_name.git"
+    src_url="$(format_source_url "$PROTOCOL" "$SOURCE_HOST" "$SPEC_ORG" "$SPEC_REPO")"
+    dest_url="https://$DEST_HOST/$DEST_ORG/$SPEC_DEST.git"
 
     if ! src_tips="$(tips "$src_url" 2>&1)"; then
-        log "FAIL  $src_org/$src_repo: cannot read source ($src_tips)"
-        FAILED=$((FAILED + 1)); continue
+        log "FAIL  $SPEC_ORG/$SPEC_REPO: cannot read source ($src_tips)"
+        FAILED=$((FAILED + 1)); return 0
     fi
     if ! dest_tips="$(tips "$dest_url" 2>&1)"; then
-        log "FAIL  $dest_name: cannot read destination ($dest_tips)"
-        FAILED=$((FAILED + 1)); continue
+        log "FAIL  $SPEC_DEST: cannot read destination ($dest_tips)"
+        FAILED=$((FAILED + 1)); return 0
     fi
 
     if [ "$src_tips" = "$dest_tips" ]; then
-        log "OK    $src_org/$src_repo -> $DEST_ORG/$dest_name  ($(printf '%s\n' "$src_tips" | wc -l | tr -d ' ') refs, identical tips)"
-    else
-        log "DIFF  $src_org/$src_repo -> $DEST_ORG/$dest_name"
-        # diff exits 1 on differences, which is the expected result here.
-        { diff <(printf '%s\n' "$src_tips") <(printf '%s\n' "$dest_tips") || [ $? -eq 1 ]; } |
-            sed -n 's/^/        /;1,40p'
-        FAILED=$((FAILED + 1))
+        ref_count="$(printf '%s\n' "$src_tips" | wc -l | tr -d ' ')"
+        log "OK    $SPEC_ORG/$SPEC_REPO -> $DEST_ORG/$SPEC_DEST  ($ref_count refs, identical tips)"
+        return 0
     fi
+
+    log "DIFF  $SPEC_ORG/$SPEC_REPO -> $DEST_ORG/$SPEC_DEST"
+    # diff exits 1 on differences, which is the expected result here.
+    { diff <(printf '%s\n' "$src_tips") <(printf '%s\n' "$dest_tips") || [ $? -eq 1 ]; } |
+        sed -n 's/^/        /;1,40p'
+    FAILED=$((FAILED + 1))
+}
+
+FAILED=0
+for spec in "${REPO_ARGS[@]}"; do
+    verify_one_spec "$spec"
 done
 
 echo

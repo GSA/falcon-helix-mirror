@@ -9,7 +9,7 @@ source "$(dirname "$0")/common.sh"
 confirm=1
 case "${1:-}" in
     --yes|-y) confirm=0 ;;
-    -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) show_help "$0"; exit 0 ;;
     "") ;;
     *) die "unknown option: $1" ;;
 esac

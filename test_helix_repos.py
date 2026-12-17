@@ -692,7 +692,8 @@ class EndToEndTests(unittest.TestCase):
                        "mirror-helix-to-github.sh", "verify-mirror.sh"):
             help_run = self.run_kit(script, "--help")
             self.assertEqual(help_run.returncode, 0, f"{script}: {help_run.stdout}")
-            self.assertTrue(help_run.stdout.strip(), script)
+            self.assertIn("Usage", help_run.stdout, script)
+            self.assertNotIn('source "$(dirname', help_run.stdout, script)
 
 
 if __name__ == "__main__":

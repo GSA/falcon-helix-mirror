@@ -8,7 +8,7 @@
 source "$(dirname "$0")/common.sh"
 
 case "${1:-}" in
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) show_help "$0"; exit 0 ;;
     "") ;;
     *) die "unknown option: $1" ;;
 esac
