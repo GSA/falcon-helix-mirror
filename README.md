@@ -30,7 +30,7 @@ Run it on your **AWS WorkSpace**. That machine can reach both Helix and github.c
    access requests in its issues or pull requests.
 
    ```bash
-   GH_HOST=github.com gh repo clone biggestbinary/helix-mirror
+   GH_HOST=github.com gh repo clone GSA/falcon-helix-mirror helix-mirror
    ```
 
    Later, run `git -C helix-mirror pull` to pick up new versions.
@@ -119,6 +119,34 @@ on a repository (or a custom role), it is reported as `already` and left alone.
 Repos you can't administer, or that are not in your repos file, are skipped and
 reported.
 
+## No PR merges on GitHub (repository admins)
+
+Helix is the only source of truth for every mirrored branch. Teammates open
+a PR on the GSA mirror. The owner promotes it to Helix, where it is reviewed and
+merged. Then `land` (or anyone's `update.sh`) fast-forwards the mirror from
+Helix. Nobody merges the PR on github.com.
+
+A repository ruleset, `helix-mirror-merge-guard`, prevents accidental merges. It
+covers updates, deletion and force-pushes on all branches. Teammates are
+trusted, so every role that can push (write, maintain, admin) bypasses it:
+
+- Everyone's sync, feature-branch pushes and `land` still work. GitHub prints a
+  "bypassed rule" notice on each push. That is expected.
+- GitHub marks every PR as blocked, whatever its base branch. `gh pr merge` refuses
+  unless you add `--admin`, and the web page needs the "bypass rules" box
+  ticked. Don't do either.
+
+`update.sh` re-applies the ruleset to every
+mirror you administer. To apply it by hand:
+
+```bash
+./protect-mirrors.sh --repo falcon-app   # one or more repos
+./protect-mirrors.sh --all               # every mirror in your repos file that you administer
+```
+
+It is safe to re-run. A matching ruleset is left alone and a changed one is
+reset.
+
 ## Mirror source identity
 
 When a mirror is created, the kit records which Helix repository it came from in
@@ -172,7 +200,7 @@ Change these with environment variables. You usually won't need to.
 | `HELIX_MIRROR_REPOS` | `~/.config/helix-mirror/repos.txt` |
 | `HELIX_MIRROR_PREFIX` | `falcon-` |
 | `GITHUB_DEST_ORG` | `GSA` |
-| `HELIX_MIRROR_ACCESS_REPO` | `biggestbinary/helix-mirror`. Access requests are filed here only if the repository is private, and this kit is public, so by default nothing is filed. Set it to a private repo to turn filing on, or leave it empty to turn it off. |
+| `HELIX_MIRROR_ACCESS_REPO` | `GSA/falcon-helix-mirror`. Access requests are filed here only if the repository is private, and this kit is public, so by default nothing is filed. Set it to a private repo to turn filing on, or leave it empty to turn it off. |
 | `HELIX_HOST` | `github.helix.gsa.gov` |
 
 ## Working on a repository
@@ -259,6 +287,7 @@ Done. Repos file: ~/.config/helix-mirror/repos.txt   Clones: ~/falcon
 | `install.sh`, `update.sh` | The two commands above |
 | `request-access.sh` | Asks again for access to existing mirrors you can't see |
 | `grant-access.sh` | For admins: gives a github.com account access to the mirrors |
+| `protect-mirrors.sh` | For admins: blocks accidental PR merges on the mirrors (pushers bypass, so syncs and pushes still work) |
 | `common.sh` | Shared steps behind both commands |
 | `helix_repos.py` | Finds Helix repositories, picks names, checks that destinations are safe, and handles access requests and grants |
 | `mirror-helix-to-github.sh` | Makes the first private mirror of each repository |
