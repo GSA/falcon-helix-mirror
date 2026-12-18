@@ -162,7 +162,15 @@ a = sys.argv[1:]
 def bare(name): return os.path.join(root, "gsa", "GSA", name + ".git")
 if a[:2] == ["auth", "status"]: sys.exit(0)
 if a[:2] == ["repo", "view"]: sys.exit(0 if os.path.isdir(bare(a[2].split("/")[1])) else 1)
+def visibility_file(name): return os.path.join(root, "visibility", name)
+def visibility(name):
+    try: return open(visibility_file(name)).read().strip()
+    except FileNotFoundError: return "private"
 if a[:2] == ["repo", "create"]:
+    # Like gh: the repository is only as private as the flags requested.
+    os.makedirs(os.path.join(root, "visibility"), exist_ok=True)
+    with open(visibility_file(a[2].split("/")[1]), "w") as fh:
+        fh.write("private" if "--private" in a else "public")
     subprocess.run(["git", "init", "-q", "--bare", bare(a[2].split("/")[1])], check=True)
     sys.exit(0)
 if a[:2] == ["repo", "edit"]: sys.exit(0)
@@ -178,7 +186,8 @@ if path.startswith("user/repos"):
         print(open(os.path.join(root, "helix-listing.tsv")).read(), end="")
     else:
         for repo_dir in sorted(glob.glob(os.path.join(root, "gsa", "GSA", "*.git"))):
-            print(f"GSA\t{os.path.basename(repo_dir)[:-4]}\tprivate\ttrue")
+            name = os.path.basename(repo_dir)[:-4]
+            print(f"GSA\t{name}\t{visibility(name)}\ttrue")
     sys.exit(0)
 if path == "user": print("tester"); sys.exit(0)
 if path.startswith("orgs/GSA/teams/falcon-admins/memberships/"): print("active"); sys.exit(0)
@@ -188,8 +197,9 @@ if path.startswith("repos/"):
     name = path.split("/")[2]
     if not os.path.isdir(bare(name)): sys.exit("gh: Not Found (HTTP 404)")
     jq = a[a.index("--jq") + 1]
-    if "join" in jq: print(f"GSA/{name} private true false")
-    else: print(f"GSA/{name}\tprivate\tfalse")
+    vis = visibility(name)
+    if "join" in jq: print(f"GSA/{name} {vis} {str(vis == 'private').lower()} false")
+    else: print(f"GSA/{name}\t{vis}\tfalse")
     sys.exit(0)
 sys.exit("fake gh: unsupported api " + path)
 '''
@@ -313,6 +323,43 @@ class EndToEndTests(unittest.TestCase):
         verify = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
                               "--dest-org", "GSA", "--repos-file", str(repos_file))
         self.assertEqual(verify.returncode, 0, verify.stdout)
+
+    def test_created_mirror_is_private_and_reused_mirror_must_be_private(self):
+        app = self.helix_repo("FSS19-Cloud", "app")
+        infra = self.helix_repo("FSS19-Cloud", "infra")
+        dest = self.root / "gsa" / "GSA"
+
+        def mirror(spec):
+            return self.run_kit("mirror-helix-to-github.sh", "--source-host", "localhost",
+                                "--dest-org", "GSA", "--skip-preflight", spec)
+
+        # Creation: the new repository comes out private and receives the mirror.
+        created = mirror("FSS19-Cloud/app=falcon-app")
+        self.assertEqual(created.returncode, 0, created.stdout)
+        self.assertEqual((self.root / "visibility" / "falcon-app").read_text(), "private")
+        self.assertEqual(self.gsa_head("falcon-app"), self.git("rev-parse", "HEAD", cwd=app))
+
+        # Reuse of an existing (empty) private destination fills it in.
+        self.git("init", "-q", "--bare", str(dest / "falcon-infra.git"))
+        self.assertEqual(mirror("FSS19-Cloud/infra=falcon-infra").returncode, 0)
+        self.assertEqual(self.gsa_head("falcon-infra"), self.git("rev-parse", "HEAD", cwd=infra))
+
+        # Reuse of a destination that is no longer private is refused and left untouched.
+        (self.root / "visibility" / "falcon-app").write_text("public")
+        before = self.gsa_head("falcon-app")
+        self.helix_repo("FSS19-Cloud", "app")
+        refused = self.run_kit("mirror-helix-to-github.sh", "--source-host", "localhost", "--dest-org", "GSA",
+                               "--skip-preflight", "--allow-nonempty", "FSS19-Cloud/app=falcon-app")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertEqual(self.gsa_head("falcon-app"), before)
+
+        # A pre-existing public destination is refused before anything is pushed.
+        self.helix_repo("FSS19-Cloud", "web")
+        self.git("init", "-q", "--bare", str(dest / "falcon-web.git"))
+        (self.root / "visibility" / "falcon-web").write_text("public")
+        refused = mirror("FSS19-Cloud/web=falcon-web")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertEqual(self.git("--git-dir", str(dest / "falcon-web.git"), "for-each-ref"), "")
 
 
 if __name__ == "__main__":
