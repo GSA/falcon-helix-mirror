@@ -156,6 +156,12 @@ Update **only a single repository** without scanning or checking the rest:
 - It verifies that every target mirror is still **private** before syncing.
 - It fast-forwards GSA branches and tags to match Helix without force-pushing,
   merging, or deleting branches.
+- It makes sure each clone in `~/falcon` fetches **all** GSA branches, so a
+  teammate's branch shows up as `origin/<branch>`.
+- It fast-forwards your local branches in `~/falcon` whose upstream
+  (`origin/<branch>` or `helix/<branch>`) moved ahead. It skips a checked-out
+  branch that has uncommitted changes and prints a note. It never moves a
+  local branch that has commits of its own.
 
 ## Working on a repository
 
@@ -181,13 +187,22 @@ merge a PR directly on `github.com`.**
 /path/to/helix-mirror/sync-helix-gsa.py pull \
     --repo supply-chain-user-interface
 
-# Push a local branch from ~/falcon/<repo> directly to Helix:
+# Push a branch directly to Helix and keep GSA and ~/falcon/<repo> in step:
 /path/to/helix-mirror/sync-helix-gsa.py push \
     --repo supply-chain-user-interface --branch my-change --pr
 
 # Check how GSA and Helix differ, without changing anything:
 /path/to/helix-mirror/sync-helix-gsa.py status -v
 ```
+
+`push` works with a branch that you committed in `~/falcon/<repo>` or pushed
+to the GSA mirror from another machine (for example GitHub Desktop). It
+fetches both remotes, then takes the newest commit of the branch from the local
+clone, Helix, and GSA. It fast-forwards Helix and GSA to that commit. It also
+creates or fast-forwards the local branch, unless that branch is checked out
+with uncommitted changes. It never force-pushes. If the branch has different
+commits on different sides, it reports `DIVERGED` and pushes nothing. Merge or
+rebase the branch in `~/falcon/<repo>`, then run `push` again.
 
 ---
 

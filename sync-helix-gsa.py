@@ -12,14 +12,20 @@ and to open a pull request on either side.
 Commands
     status   fetch both remotes and report per-branch divergence (read-only)
     pull     fast-forward GSA branches from Helix; never force, never merge
-    push     push a local branch to Helix and optionally open a PR there
+    push     bring a branch (local or GSA-only) to the same commit on Helix,
+             GSA and the local clone; optionally open a Helix PR
     promote  send an open GSA mirror PR straight to Helix (no local branch)
     land     merge a Helix PR, fast-forward GSA, and reconcile the GSA PR
 
 Safety rules this tool will not break:
-  * The working tree and the checked-out branch are never touched. Syncing
-    moves remote refs with refspecs, so a dirty tree and a feature branch
-    survive every run.
+  * The working tree is never touched, except for a fast-forward. `pull` and
+    `push` fast-forward local branches whose upstream moved ahead; a
+    checked-out branch moves only when it has no uncommitted changes. A local
+    branch with commits of its own is never moved or rewritten.
+  * Every clone fetches all GSA branches into refs/remotes/origin/*, so a
+    teammate's branch is always visible after a sync.
+  * `push` only fast-forwards. If the branch differs on the local clone,
+    Helix and GSA in ways a fast-forward cannot fix, nothing is pushed.
   * Syncing (`pull`) never force-pushes or merges; a branch that moved on
     both sides is reported and skipped, and the run exits non-zero. Helix is
     never force-pushed. `land` merges only the requested Helix PR (pinned to
@@ -83,6 +89,7 @@ PREFLIGHT_TIMEOUT = 30
 # Helix tags are fetched outside refs/tags so that adding the helix remote
 # cannot rewrite or shadow tags an existing working clone already has.
 HELIX_TAG_NS = "refs/helix-tags"
+ORIGIN_BRANCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*"
 
 DEFAULT_REPOS_FILE = "~/.config/helix-mirror/repos.txt"
 PR_SYNC_POLL_DELAYS = (0.0, 0.5, 1.0, 2.0, 3.0)
@@ -351,6 +358,7 @@ class Repo:
         problems = self._verify_origin_remote() + self._ensure_helix_remote(dry_run)
         if not dry_run and not problems:
             self.configure_helix_refspecs()
+            self.configure_origin_refspec()
         return problems
 
     def source_id(self):
@@ -433,6 +441,20 @@ class Repo:
             cwd=self.path,
         )
         git(["config", "remote.helix.tagOpt", "--no-tags"], cwd=self.path)
+
+    def configure_origin_refspec(self):
+        """Make sure every GSA branch is fetched into refs/remotes/origin/*.
+
+        A single-branch clone fetches only one branch, so a teammate's branch
+        never appears as origin/<branch>. Extra refspecs are left in place.
+        """
+        _, out = git(
+            ["config", "--get-all", "remote.origin.fetch"], cwd=self.path, check=False
+        )
+        if ORIGIN_BRANCH_REFSPEC in out.splitlines():
+            return
+        git(["config", "--add", "remote.origin.fetch", ORIGIN_BRANCH_REFSPEC], cwd=self.path)
+        log(f"    origin now fetches all branches ({ORIGIN_BRANCH_REFSPEC})")
 
     # -- reading state -------------------------------------------------
 
@@ -606,27 +628,75 @@ class Repo:
         log(f"    pushed {commit_oid[:12]} -> {remote}:{branch}")
         return None
 
-    def push_branch(self, branch, remote, dry_run=False):
-        """Push one local branch to a remote without force."""
-        code, _ = git(
-            ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
-            cwd=self.path,
-            check=False,
-        )
-        if code != 0:
-            return f"no local branch {branch!r} in {self.path}"
-        if dry_run:
-            log(f"    would push {branch} -> {remote}")
-            return None
+    def local_branches(self):
+        """(branch, oid, upstream ref, worktree path or '') for each local branch."""
+        fmt = "%(refname:lstrip=2)%00%(objectname)%00%(upstream)%00%(worktreepath)"
         code, out = git(
-            ["push", remote, f"refs/heads/{branch}:refs/heads/{branch}"],
-            cwd=self.path,
-            check=False,
+            ["for-each-ref", f"--format={fmt}", "refs/heads"], cwd=self.path, check=False
         )
+        if code == 0:
+            return [tuple(line.split("\0")) for line in out.splitlines() if line]
+        # Git older than 2.23 has no %(worktreepath); assume only this worktree.
+        _, head = git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=self.path, check=False)
+        fmt = "%(refname:lstrip=2)%00%(objectname)%00%(upstream)"
+        _, out = git(["for-each-ref", f"--format={fmt}", "refs/heads"], cwd=self.path)
+        rows = []
+        for line in filter(None, out.splitlines()):
+            branch, oid, upstream = line.split("\0")
+            rows.append((branch, oid, upstream, str(self.path) if branch == head else ""))
+        return rows
+
+    def fast_forward_local(self, branch, current, target, worktree="", dry_run=False):
+        """Move a local branch from current to target, which must contain it.
+
+        A checked-out branch is merged --ff-only in its worktree, and only when
+        that worktree has no uncommitted changes. Returns a note when the branch
+        is left alone, else None.
+        """
+        if dry_run:
+            log(f"    would fast-forward local {branch} to {target[:12]}")
+            return None
+        if worktree:
+            _, dirty = git(
+                ["status", "--porcelain", "--untracked-files=no"], cwd=worktree
+            )
+            if dirty:
+                return (
+                    f"local {branch} has uncommitted changes in {worktree}; not moved "
+                    f"(run 'git merge --ff-only {target[:12]}' when ready)"
+                )
+            code, out = git(
+                ["merge", "--ff-only", "--quiet", target], cwd=worktree, check=False
+            )
+        else:
+            code, out = git(
+                ["update-ref", f"refs/heads/{branch}", target, current],
+                cwd=self.path,
+                check=False,
+            )
         if code != 0:
-            return f"push of {branch} to {remote} failed: {_tail_lines(out)}"
-        log(f"    pushed {branch} to {remote}")
+            return f"could not fast-forward local {branch}: {_last_line(out, f'exit {code}')}"
+        log(f"    fast-forwarded local {branch} to {target[:12]}")
         return None
+
+    def fast_forward_tracking_branches(self, dry_run=False):
+        """Fast-forward local branches that are behind their origin or helix upstream.
+
+        Branches with commits of their own are never moved. Returns (moved, notes).
+        """
+        moved, notes = [], []
+        for branch, oid, upstream, worktree in self.local_branches():
+            if not upstream.startswith(("refs/remotes/origin/", "refs/remotes/helix/")):
+                continue
+            target = self.rev_parse(upstream)
+            if not target or target == oid or not self.is_ancestor(oid, target):
+                continue
+            note = self.fast_forward_local(branch, oid, target, worktree, dry_run)
+            if note:
+                notes.append(note)
+            else:
+                moved.append(branch)
+        return moved, notes
 
 
 @dataclass(frozen=True)
@@ -1086,6 +1156,13 @@ def _sync_one_repo(repo, args, do_push):
             repo, rows, tag_rows, args.dry_run, record
         ):
             return record, True, 0
+        if do_push:
+            moved, notes = repo.fast_forward_tracking_branches(dry_run=args.dry_run)
+            record["local_fast_forwarded"] = moved
+            for note in notes:
+                log(f"    note: {note}")
+            if notes:
+                record["local_notes"] = notes
 
         diverged = _count_diverged_refs(rows, tag_rows)
         if diverged:
@@ -1139,18 +1216,83 @@ def run_sync(args, config, repos, do_push):
     return 0
 
 
+PUSH_SIDES = ("local", "helix", "origin")
+
+
+def _branch_tips(repo, branch):
+    """Tip of branch in the local clone, on Helix and on GSA (missing sides omitted)."""
+    refs = {
+        "local": f"refs/heads/{branch}",
+        "helix": f"refs/remotes/helix/{branch}",
+        "origin": f"refs/remotes/origin/{branch}",
+    }
+    tips = {side: repo.rev_parse(ref) for side, ref in refs.items()}
+    return {side: oid for side, oid in tips.items() if oid}
+
+
+def _newest_tip(repo, tips):
+    """Return the tip that contains every other tip, or None if they diverged."""
+    for candidate in tips.values():
+        if all(repo.is_ancestor(other, candidate) for other in tips.values()):
+            return candidate
+    return None
+
+
+def _update_local_branch(repo, branch, target, local_oid, dry_run):
+    """Create or fast-forward the local branch. Return a note when it is left alone."""
+    if local_oid == target:
+        return None
+    if local_oid is None:
+        if dry_run:
+            log(f"    would create local {branch}")
+            return None
+        git(["branch", "--no-track", branch, target], cwd=repo.path)
+        git(["config", f"branch.{branch}.remote", "origin"], cwd=repo.path)
+        git(["config", f"branch.{branch}.merge", f"refs/heads/{branch}"], cwd=repo.path)
+        log(f"    created local {branch} at {target[:12]} (tracks origin/{branch})")
+        return None
+    worktree = next((w for b, _, _, w in repo.local_branches() if b == branch), "")
+    return repo.fast_forward_local(branch, local_oid, target, worktree, dry_run)
+
+
 def run_push(args, config, repos):
+    """Bring a branch to the same commit locally, on Helix and on GSA. Never force."""
     repo = _require_single_repo(repos, "push")
-    session = SingleRepoSession(repo, args, branch=args.branch)
+    branch = args.branch
+    session = SingleRepoSession(repo, args, branch=branch)
     log(f"=== {repo.path}")
-    remotes = ("helix",) if args.dry_run else ("helix", "origin")
-    if not session.prepare(remotes=remotes, verify=not args.dry_run):
+    if not session.prepare(verify=not args.dry_run):
         return 1
 
-    error = repo.push_branch(args.branch, "helix", dry_run=args.dry_run)
-    if error:
-        return session.fail(error)
-    session.record["pushed" if not args.dry_run else "would_push"] = [args.branch]
+    tips = _branch_tips(repo, branch)
+    if not tips:
+        return session.fail(f"branch {branch!r} not found locally, on GSA, or on Helix")
+    target = _newest_tip(repo, tips)
+    if target is None:
+        found = ", ".join(f"{side} {tips[side][:12]}" for side in PUSH_SIDES if side in tips)
+        return session.fail(
+            f"DIVERGED: {branch} has different commits on each side ({found}); "
+            f"merge or rebase in {repo.path}, then push again. Nothing was pushed."
+        )
+    session.record["commit"] = target
+
+    updated = []
+    for remote in ("helix", "origin"):
+        if tips.get(remote) == target:
+            continue
+        error = repo.push_commit(target, branch, remote, dry_run=args.dry_run)
+        if error:
+            return session.fail(error)
+        updated.append(remote)
+    if not updated:
+        log(f"    {branch} already at {target[:12]} on Helix and GSA")
+    session.record["pushed" if not args.dry_run else "would_push"] = [branch]
+    session.record["remotes_updated"] = updated
+
+    note = _update_local_branch(repo, branch, target, tips.get("local"), args.dry_run)
+    if note:
+        log(f"    note: {note}")
+        session.record["local_note"] = note
     if args.pr:
         pr_draft = PullRequestDraft(
             branch=args.branch, base=args.base, title=args.title, body=args.body
@@ -1688,9 +1830,11 @@ def _add_subparser(sub, name, help_text):
 
 def _configure_pr_subparsers(sub):
     push = _add_subparser(
-        sub, "push", "push a local branch to Helix, optionally with a PR"
+        sub, "push", "fast-forward a branch on Helix, GSA and locally, optionally with a PR"
     )
-    push.add_argument("--branch", required=True, help="local branch to send upstream")
+    push.add_argument(
+        "--branch", required=True, help="branch to send upstream (local or GSA-only)"
+    )
     push.add_argument("--pr", action="store_true", help="open a pull request on Helix")
     push.add_argument("--base", default="", help="PR base branch (default: Helix HEAD)")
     push.add_argument("--title", default="")

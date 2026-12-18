@@ -280,19 +280,107 @@ class CommandLineTests(_CommandLineBase):
         self.assertEqual(before, self.gsa_tip())
         self.assertNotEqual(before, self.helix_tip())
 
-    def test_push_sends_local_branch_upstream(self):
+    def prepare_clone(self):
         self.invoke("status")
         path = self.into / "app"
         self.git_in(path, ["config", "user.email", "t@example.invalid"])
         self.git_in(path, ["config", "user.name", "Test"])
+        return path
+
+    def test_push_sends_local_branch_to_helix_and_gsa(self):
+        path = self.prepare_clone()
         self.git_in(path, ["checkout", "-q", "-b", "feat/x"])
         (path / "new").write_text("n\n", encoding="utf-8")
         self.git_in(path, ["add", "."])
         self.git_in(path, ["commit", "-qm", "feature"])
+        local = self.git_in(path, ["rev-parse", "HEAD"]).strip()
 
         code, output = self.invoke("push", "--branch", "feat/x")
         self.assertEqual(code, 0, output)
-        self.assertIn("refs/heads/feat/x", run(["git", f"--git-dir={self.helix}", "for-each-ref", "refs/heads"]))
+        self.assertEqual(self.helix_tip("feat/x"), local)
+        self.assertEqual(self.gsa_tip("feat/x"), local)
+
+    def test_push_branch_that_exists_only_on_gsa(self):
+        """A teammate pushed from another machine; the Workspace clone has no local branch."""
+        path = self.prepare_clone()
+        other = self.root / "desktop"
+        run(["git", "clone", "-q", str(self.gsa), str(other)])
+        run(["git", "config", "user.email", "t@example.invalid"], cwd=other)
+        run(["git", "config", "user.name", "Test"], cwd=other)
+        run(["git", "checkout", "-q", "-b", "feat/desktop"], cwd=other)
+        (other / "d").write_text("d\n", encoding="utf-8")
+        run(["git", "add", "."], cwd=other)
+        run(["git", "commit", "-qm", "from desktop"], cwd=other)
+        run(["git", "push", "-q", "origin", "feat/desktop"], cwd=other)
+        commit = self.gsa_tip("feat/desktop")
+
+        code, output = self.invoke("push", "--branch", "feat/desktop")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.helix_tip("feat/desktop"), commit)
+        self.assertEqual(self.git_in(path, ["rev-parse", "feat/desktop"]).strip(), commit)
+        self.assertEqual(
+            self.git_in(path, ["rev-parse", "--abbrev-ref", "feat/desktop@{upstream}"]).strip(),
+            "origin/feat/desktop",
+        )
+
+    def test_push_refuses_diverged_branch_without_writing(self):
+        path = self.prepare_clone()
+        self.git_in(path, ["checkout", "-q", "-b", "feat/y"])
+        (path / "a").write_text("a\n", encoding="utf-8")
+        self.git_in(path, ["add", "."])
+        self.git_in(path, ["commit", "-qm", "gsa side"])
+        self.git_in(path, ["push", "-q", "origin", "feat/y"])
+        self.git_in(path, ["reset", "-q", "--hard", "HEAD~1"])
+        (path / "b").write_text("b\n", encoding="utf-8")
+        self.git_in(path, ["add", "."])
+        self.git_in(path, ["commit", "-qm", "local side"])
+        gsa_before = self.gsa_tip("feat/y")
+
+        code, output = self.invoke("push", "--branch", "feat/y")
+        self.assertEqual(code, 1, output)
+        self.assertIn("DIVERGED", output)
+        self.assertEqual(self.gsa_tip("feat/y"), gsa_before)
+        self.assertNotIn("feat/y", run(["git", f"--git-dir={self.helix}", "branch"]))
+
+    def test_pull_repairs_single_branch_clone_and_fast_forwards_local_branches(self):
+        path = self.prepare_clone()
+        self.git_in(path, ["checkout", "-q", "-b", "feat/mine"])
+        (path / "mine").write_text("m\n", encoding="utf-8")
+        self.git_in(path, ["add", "."])
+        self.git_in(path, ["commit", "-qm", "unpushed work"])
+        mine = self.git_in(path, ["rev-parse", "HEAD"]).strip()
+        self.git_in(path, ["branch", "-q", "--set-upstream-to=origin/master", "feat/mine"])
+        self.git_in(path, ["checkout", "-q", "master"])
+        self.git_in(path, ["config", "--unset-all", "remote.origin.fetch"])
+        self.git_in(path, ["config", "remote.origin.fetch",
+                           "+refs/heads/master:refs/remotes/origin/master"])
+
+        other = self.root / "desktop"
+        run(["git", "clone", "-q", str(self.gsa), str(other)])
+        run(["git", "config", "user.email", "t@example.invalid"], cwd=other)
+        run(["git", "config", "user.name", "Test"], cwd=other)
+        run(["git", "checkout", "-q", "-b", "feat/teammate"], cwd=other)
+        (other / "t").write_text("t\n", encoding="utf-8")
+        run(["git", "add", "."], cwd=other)
+        run(["git", "commit", "-qm", "teammate"], cwd=other)
+        run(["git", "push", "-q", "origin", "feat/teammate"], cwd=other)
+
+        self.commit_upstream("upstream change")
+        (path / "f").write_text("uncommitted\n", encoding="utf-8")
+        code, output = self.invoke("pull")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            self.git_in(path, ["rev-parse", "origin/feat/teammate"]).strip(),
+            self.gsa_tip("feat/teammate"),
+        )
+        self.assertNotEqual(self.git_in(path, ["rev-parse", "master"]).strip(), self.gsa_tip())
+        self.assertEqual((path / "f").read_text(encoding="utf-8"), "uncommitted\n")
+        self.assertEqual(self.git_in(path, ["rev-parse", "feat/mine"]).strip(), mine)
+
+        self.git_in(path, ["checkout", "-q", "--", "f"])
+        code, output = self.invoke("pull")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.git_in(path, ["rev-parse", "master"]).strip(), self.gsa_tip())
 
 
 class PromoteAndLandTests(_CommandLineBase):
