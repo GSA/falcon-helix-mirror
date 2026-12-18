@@ -1384,8 +1384,8 @@ def run_promote(args, config, repos):
     expected_head = getattr(args, "expected_head", "")
     if expected_head and head_oid != expected_head:
         return session.fail(
-            f"GSA PR #{args.gsa_pr} moved to {head_oid[:12]} after it was approved at "
-            f"{expected_head[:12]}; nothing was sent. Get a new approval, then run again."
+            f"GSA PR #{args.gsa_pr} moved to {head_oid[:12]} after the list was shown at "
+            f"{expected_head[:12]}; nothing was sent. Run again."
         )
     session.record["branch"] = branch
     session.record["head_oid"] = head_oid
@@ -1431,6 +1431,18 @@ class LandOperation:
         self.record["helix_pr"] = helix_pr["number"]
         if gsa_pr:
             self.record["gsa_pr"] = gsa_pr["number"]
+        expected_base = getattr(self.args, "expected_helix_base", None)
+        if expected_base:
+            error = self._require_same_base(gsa_pr, helix_pr, expected_base)
+            if error:
+                return self.session.fail(error)
+        expected_head = getattr(self.args, "expected_helix_head", None)
+        if expected_head:
+            error = self._require_helix_approval(
+                helix_pr, expected_head, self.args.expected_helix_base
+            )
+            if error:
+                return self.session.fail(error)
 
         helix_pr, early_code = self._ensure_helix_merged(gsa_pr, helix_pr)
         if early_code is not None:
@@ -1452,6 +1464,42 @@ class LandOperation:
             log(f"    {diverged} ref(s) diverged and were left untouched")
             return self.session.finish(1)
         return self.session.finish(0)
+
+    def _require_same_base(self, gsa_pr, helix_pr, expected_base):
+        """Fail if either PR now targets a different base than the list showed."""
+        mirror_base, error = _resolve_promote_base(self.repo, gsa_pr or {}, "")
+        if error:
+            return error
+        if mirror_base != expected_base or helix_pr.get("baseRefName") != expected_base:
+            return (
+                f"the base branch changed since the list was shown (expected {expected_base}, "
+                f"mirror PR now goes to {mirror_base}, Helix PR #{helix_pr['number']} targets "
+                f"{helix_pr.get('baseRefName')}); nothing was merged. Run again."
+            )
+        return None
+
+    def _require_helix_approval(self, helix_pr, expected_head, expected_base):
+        """Fail unless the open Helix PR is still approved at the head shown to the person."""
+        current, error = view_pr(
+            self.repo.config.source_host, self.repo.helix_slug, helix_pr["number"],
+            HELIX_OPEN_PR_FIELDS, self.repo.path,
+        )
+        if error:
+            return error
+        if (
+            helix_pr.get("state") != "OPEN"
+            or current.get("headRefOid") != expected_head
+            or current.get("baseRefName") != expected_base
+        ):
+            return (
+                f"Helix PR #{helix_pr['number']} changed since the list was shown; "
+                "nothing was merged. Run again."
+            )
+        approved, _, reason = helix_approval(current)
+        if not approved:
+            return f"Helix PR #{helix_pr['number']} is not approved: {reason}; nothing was merged"
+        helix_pr["headRefOid"] = expected_head
+        return None
 
     def _discover_helix_pr(self, branch):
         matches, error = self.helix_prs.list_same_repo(branch, "all")
@@ -1811,10 +1859,19 @@ COPY_CHOICES = (COPY_TO_GSA, COPY_TO_HELIX, COPY_BOTH, COPY_NONE)
 
 COMMIT_LOG_FORMAT = "%h%x1f%an%x1f%aI%x1f%s"
 MAX_COMMITS_SHOWN = 10
-OPEN_PR_FIELDS = (
-    "number,title,author,createdAt,updatedAt,reviewDecision,isDraft,reviews,"
+GSA_OPEN_PR_FIELDS = (
+    "number,title,author,createdAt,updatedAt,isDraft,"
     "headRefName,headRefOid,baseRefName,isCrossRepository,url"
 )
+HELIX_OPEN_PR_FIELDS = (
+    "number,title,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,"
+    "reviewDecision,reviews,url"
+)
+# What `update` does with an open GSA mirror PR when copying to Helix.
+SEND = "send"    # push it to Helix and open or update the Helix PR
+MERGE = "merge"  # its Helix PR is approved on Helix: merge there, update GSA
+WAIT = "wait"    # already on Helix; waiting for a Helix approval
+FINISH = "finish"  # already merged on Helix: only update commercial GitHub
 
 
 def format_when(iso):
@@ -1846,17 +1903,15 @@ def commit_log(repo, *rev_args):
     return commits, total
 
 
-def pr_approval(pr):
-    """(approved, approvers, reason) for an open GSA mirror PR.
+def helix_approval(pr):
+    """(approved, approvers, reason) for an open Helix PR.
 
-    Only an approval of the current head commit counts, so a push after the
-    review needs a new approval before anything goes to Helix. Uses `reviews`
-    because gh's `latestReviews` does not report the reviewed commit.
+    Only an approval of the current head commit counts, so new commits need a
+    new Helix approval before they are merged. Uses `reviews` because gh's
+    `latestReviews` does not report the reviewed commit.
     """
     if pr.get("isDraft"):
-        return False, [], "draft"
-    if pr.get("isCrossRepository"):
-        return False, [], "comes from a fork"
+        return False, [], "the Helix PR is a draft"
     latest = {}
     for review in sorted(pr.get("reviews") or [], key=lambda r: r.get("submittedAt") or ""):
         if review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
@@ -1864,7 +1919,7 @@ def pr_approval(pr):
     if pr.get("reviewDecision") == "CHANGES_REQUESTED" or any(
         r.get("state") == "CHANGES_REQUESTED" for r in latest.values()
     ):
-        return False, [], "changes requested"
+        return False, [], "changes requested on Helix"
     approvers, stale = [], []
     for login, review in sorted(latest.items()):
         if review.get("state") != "APPROVED":
@@ -1877,9 +1932,10 @@ def pr_approval(pr):
         return True, approvers, ""
     if stale:
         return False, [], (
-            f"approved by {', '.join(stale)} before the last push; needs a new approval"
+            f"approved on Helix by {', '.join(stale)} before the last push; "
+            "needs a new Helix approval"
         )
-    return False, [], "no approval yet"
+    return False, [], "waiting for approval on Helix"
 
 
 def _incoming_changes(repo, rows):
@@ -1928,27 +1984,99 @@ def _pr_entry(repo, pr, helix_default):
     }
 
 
-def _outgoing_changes(repo, rows):
-    """Open GSA mirror PRs (approved or waiting) and GSA branches with no PR."""
-    prs, error = gh_json(
-        ["pr", "list", "--repo", repo.gsa_slug, "--state", "open",
-         "--limit", "100", "--json", OPEN_PR_FIELDS],
-        host=repo.config.dest_host,
+def _open_prs(repo, host, slug, fields):
+    return gh_json(
+        ["pr", "list", "--repo", slug, "--state", "open", "--limit", "100", "--json", fields],
+        host=host,
         cwd=repo.path,
     )
+
+
+def _helix_step(entry, helix_pr):
+    """Decide SEND, MERGE or WAIT for a ready GSA PR and describe the Helix side."""
+    if helix_pr is None:
+        entry.update(action=SEND, helix_status="no Helix PR yet")
+        return
+    entry.update(
+        helix_pr=helix_pr["number"],
+        helix_url=helix_pr.get("url"),
+        helix_head=helix_pr.get("headRefOid"),
+    )
+    if helix_pr.get("headRefOid") != entry["head_oid"]:
+        entry.update(action=SEND, helix_status=(
+            f"Helix PR #{helix_pr['number']} has older commits; the new commits "
+            "will be sent and need a new Helix approval"
+        ))
+        return
+    approved, approvers, reason = helix_approval(helix_pr)
+    entry["approvers"] = approvers
+    if approved:
+        entry.update(action=MERGE, helix_status=f"Helix PR #{helix_pr['number']} is approved")
+    else:
+        entry.update(action=WAIT, helix_status=f"Helix PR #{helix_pr['number']}: {reason}")
+
+
+def _outgoing_changes(repo, rows):
+    """Open GSA mirror PRs (with their Helix state) and GSA branches with no PR."""
+    prs, error = _open_prs(repo, repo.config.dest_host, repo.gsa_slug, GSA_OPEN_PR_FIELDS)
     if error:
         return [], [], [], error
+    helix_lookup = RemotePrClient(
+        repo.config.source_host, repo.helix_slug, HELIX_OPEN_PR_FIELDS, repo.path
+    )
+    merged_lookup = repo.helix_prs()
     helix_default = repo.default_branch("helix")
-    approved, waiting = [], []
+    ready, not_ready = [], []
     for pr in sorted(prs, key=lambda p: p.get("number") or 0):
         entry = _pr_entry(repo, pr, helix_default)
-        is_approved, approvers, reason = pr_approval(pr)
-        entry["approvers"] = approvers
-        if is_approved:
-            approved.append(entry)
+        entry["approvers"] = []
+        if pr.get("isDraft"):
+            entry["reason"] = "draft on commercial GitHub; mark it ready for review to send it"
+            not_ready.append(entry)
+        elif pr.get("isCrossRepository"):
+            entry["reason"] = "comes from a fork; push the branch to the mirror to send it"
+            not_ready.append(entry)
         else:
-            entry["reason"] = reason
-            waiting.append(entry)
+            helix_prs, error = helix_lookup.list_same_repo(entry["branch"], "open")
+            if error:
+                return [], [], [], error
+            if len(helix_prs) > 1:
+                numbers = ", ".join(f"#{p['number']}" for p in helix_prs)
+                entry["reason"] = (
+                    f"branch has more than one open Helix PR ({numbers}); close the extra ones"
+                )
+                not_ready.append(entry)
+                continue
+            helix_base, error = _resolve_promote_base(repo, pr, "")
+            if error:
+                return [], [], [], error
+            entry["helix_base"] = helix_base
+            if helix_prs and helix_prs[0].get("baseRefName") != helix_base:
+                entry["reason"] = (
+                    f"Helix PR #{helix_prs[0]['number']} targets "
+                    f"{helix_prs[0].get('baseRefName')}, but this PR should go to {helix_base}; "
+                    "change the base on one of them"
+                )
+                not_ready.append(entry)
+                continue
+            if not helix_prs:
+                merged, error = merged_lookup.list_same_repo(entry["branch"], "merged")
+                if error:
+                    return [], [], [], error
+                done = [
+                    m for m in merged
+                    if m.get("headRefOid") == entry["head_oid"]
+                    and m.get("baseRefName") == helix_base
+                ]
+                if done:
+                    entry.update(
+                        action=FINISH, helix_pr=done[0]["number"], helix_url=done[0].get("url"),
+                        helix_status=f"Helix PR #{done[0]['number']} is already merged",
+                    )
+                    ready.append(entry)
+                    continue
+            _helix_step(entry, helix_prs[0] if helix_prs else None)
+            ready.append(entry)
     pr_branches = {pr.get("headRefName") for pr in prs}
     unproposed = []
     for row in rows:
@@ -1960,7 +2088,7 @@ def _outgoing_changes(repo, rows):
         )
         if total:
             unproposed.append({"branch": branch, "latest": commits[0], "total": total})
-    return approved, waiting, unproposed, None
+    return ready, not_ready, unproposed, None
 
 
 def _log_commits(commits, total, indent="        "):
@@ -1979,11 +2107,13 @@ def _log_pr(entry, gsa_slug):
         f"opened {format_when(entry['opened'])}, last updated {format_when(entry['updated'])}"
     )
     log(f"        {gsa_slug}: {entry['branch']} -> {entry['base']}   {entry['url']}")
+    if entry.get("helix_status"):
+        log(f"        Helix: {entry['helix_status']}   {entry.get('helix_url') or ''}".rstrip())
     for approver in entry["approvers"]:
-        log(f"        approved by {approver['login']} on {format_when(approver['date'])}")
+        log(f"        approved on Helix by {approver['login']} on {format_when(approver['date'])}")
     if entry.get("reason"):
-        log(f"        NOT READY: {entry['reason']}")
-    log(f"        {entry['total']} commit(s) not on Helix yet:")
+        log(f"        NOT SENT: {entry['reason']}")
+    log(f"        {entry['total']} commit(s) not on Helix main yet:")
     _log_commits(entry["commits"], entry["total"])
 
 
@@ -1998,13 +2128,21 @@ def _report_update_plan(repo, plan):
             _log_commits(item["commits"], item["total"])
         if plan["new_tags"]:
             log(f"    {len(plan['new_tags'])} new tag(s): {', '.join(plan['new_tags'][:MAX_LISTED])}")
-    if plan["approved"]:
-        log(f"  Approved on {gsa_label}, ready to go to Helix:")
-        for entry in plan["approved"]:
-            _log_pr(entry, repo.gsa_slug)
-    if plan["waiting"]:
-        log(f"  Open PRs on {gsa_label} that are NOT ready for Helix (will not be sent):")
-        for entry in plan["waiting"]:
+    headings = (
+        (SEND, f"  PRs on {gsa_label} to send to Helix for review:"),
+        (MERGE, "  PRs approved on Helix, ready to merge there:"),
+        (WAIT, "  PRs already on Helix, waiting for a Helix approval (nothing to do):"),
+        (FINISH, f"  PRs already merged on Helix; {gsa_label} still needs the update:"),
+    )
+    for action, heading in headings:
+        entries = [e for e in plan["ready"] if e["action"] == action]
+        if entries:
+            log(heading)
+            for entry in entries:
+                _log_pr(entry, repo.gsa_slug)
+    if plan["not_ready"]:
+        log(f"  Open PRs on {gsa_label} that will NOT be sent:")
+        for entry in plan["not_ready"]:
             _log_pr(entry, repo.gsa_slug)
     if plan["unproposed"]:
         log(f"  Branches on {gsa_label} with no PR (will not be sent; open a PR to review them):")
@@ -2020,7 +2158,7 @@ def _report_update_plan(repo, plan):
         log("  Changed on BOTH sides. Nothing will be copied; a person must fix these:")
         for row in plan["diverged"]:
             log(f"    {row['branch']}: {describe(row)}")
-    if not any(plan[key] for key in ("incoming", "new_tags", "approved", "waiting",
+    if not any(plan[key] for key in ("incoming", "new_tags", "ready", "not_ready",
                                      "unproposed", "diverged")):
         log("  Helix and commercial GitHub match. Nothing to copy.")
 
@@ -2037,7 +2175,7 @@ def _plan_update(repo, args, record):
             return None
         rows = repo.compare()
         tag_rows = repo.compare_tags()
-        approved, waiting, unproposed, error = _outgoing_changes(repo, rows)
+        ready, not_ready, unproposed, error = _outgoing_changes(repo, rows)
         if error:
             log(f"    could not list PRs on {repo.gsa_slug}: {error}")
             record["problems"].append(error)
@@ -2046,8 +2184,8 @@ def _plan_update(repo, args, record):
             "tag_rows": tag_rows,
             "incoming": _incoming_changes(repo, rows),
             "new_tags": [r["tag"] for r in tag_rows if r["state"] == NEW_ON_HELIX],
-            "approved": approved,
-            "waiting": waiting,
+            "ready": ready,
+            "not_ready": not_ready,
             "unproposed": unproposed,
             "diverged": [r for r in rows if r["state"] == DIVERGED],
         }
@@ -2071,7 +2209,29 @@ def _ask(prompt):
         return ""
 
 
-def _ask_direction(config, branch_count, commit_count, pr_count):
+def _helix_work(plans):
+    entries = [e for _, p in plans for e in p["ready"]]
+    return (
+        sum(1 for e in entries if e["action"] == SEND),
+        sum(1 for e in entries if e["action"] == MERGE),
+        sum(1 for e in entries if e["action"] == FINISH),
+    )
+
+
+def _helix_work_text(send_count, merge_count, finish_count):
+    parts = []
+    if send_count:
+        parts.append(f"send {send_count} PR(s) to Helix for review")
+    if merge_count:
+        parts.append(f"merge {merge_count} PR(s) approved on Helix")
+    if finish_count:
+        parts.append(f"update commercial GitHub for {finish_count} PR(s) already merged on Helix")
+    if len(parts) > 1:
+        return ", ".join(parts[:-1]) + " and " + parts[-1]
+    return "".join(parts)
+
+
+def _ask_direction(config, branch_count, commit_count, helix_text):
     gsa = f"commercial GitHub ({config.dest_host}/{config.dest_org})"
     helix = f"Helix ({config.source_host})"
     options = []
@@ -2080,12 +2240,9 @@ def _ask_direction(config, branch_count, commit_count, pr_count):
             f"Copy {helix} -> {gsa}: {branch_count} branch(es), {commit_count} commit(s) "
             "listed above"
         )))
-    if pr_count:
-        options.append((COPY_TO_HELIX, (
-            f"Copy {gsa} -> {helix}: send the {pr_count} approved PR(s) listed above "
-            "to Helix and merge them there"
-        )))
-    if branch_count and pr_count:
+    if helix_text:
+        options.append((COPY_TO_HELIX, f"Copy {gsa} -> {helix}: {helix_text}, as listed above"))
+    if branch_count and helix_text:
         options.append((COPY_BOTH, "Both of the above"))
     options.append((COPY_NONE, "Nothing. Change nothing on Helix or commercial GitHub."))
     log("")
@@ -2106,23 +2263,23 @@ def _choose_direction(args, config, plans):
         len(p["incoming"]) + (1 if p["new_tags"] else 0) for _, p in plans
     )
     commit_count = sum(i["total"] for _, p in plans for i in p["incoming"])
-    pr_count = sum(len(p["approved"]) for _, p in plans)
+    helix_text = _helix_work_text(*_helix_work(plans))
     if args.copy:
         choice = args.copy
-    elif not (branch_count or pr_count):
+    elif not (branch_count or helix_text):
         return COPY_NONE
     elif _interactive() and not args.json:
-        return _ask_direction(config, branch_count, commit_count, pr_count)
+        return _ask_direction(config, branch_count, commit_count, helix_text)
     else:
         # Unattended runs (cron) keep the old safe default: Helix -> GitHub only.
         choice = COPY_TO_GSA
-    if choice in (COPY_TO_HELIX, COPY_BOTH) and pr_count and not args.yes:
+    if choice in (COPY_TO_HELIX, COPY_BOTH) and helix_text and not args.yes:
         if not (_interactive() and not args.json):
-            log("Not sending anything to Helix: pass --yes to send approved PRs without asking.")
+            log("Nothing goes to Helix: pass --yes to do it without asking.")
             return COPY_TO_GSA if choice == COPY_BOTH else COPY_NONE
-        answer = _ask(f"Send the {pr_count} approved PR(s) listed above to Helix and merge them? [y/N] ")
+        answer = _ask(f"{helix_text[0].upper()}{helix_text[1:]}, as listed above? [y/N] ")
         if answer.lower() not in ("y", "yes"):
-            log("Nothing will be sent to Helix.")
+            log("Nothing will go to Helix.")
             return COPY_TO_GSA if choice == COPY_BOTH else COPY_NONE
     return choice
 
@@ -2138,27 +2295,62 @@ def _copy_helix_to_gsa(repo, plan, args, record):
     return ok
 
 
-def _ship_pr(repo, config, args, entry):
-    """Promote one approved GSA PR to Helix and land it. Returns (sent, result line)."""
-    number, title = entry["number"], entry["title"]
-    if args.dry_run:
-        return True, f"PR #{number} \"{title}\": would push to Helix, then open and merge a Helix PR"
-    shared = dict(vars(args), json=False, only=[], repo_specs=[], gsa_pr=number)
+def _send_pr(repo, config, args, entry, label):
+    shared = dict(vars(args), json=False, only=[], repo_specs=[], gsa_pr=entry["number"])
     promote_args = argparse.Namespace(
         **shared, base="", title=None, body=None, draft=False,
         expected_head=entry["head_oid"],
     )
     if run_promote(promote_args, config, [repo]) != 0:
-        return False, f"PR #{number} \"{title}\": NOT sent; promote stopped (see messages above)"
-    if run_land(argparse.Namespace(**shared, helix_pr=0), config, [repo]) != 0:
-        return False, (
-            f"PR #{number} \"{title}\": pushed to Helix and a Helix PR is open, but NOT merged "
-            "(see messages above; often a Helix review or check is still needed)"
-        )
-    return True, (
-        f"PR #{number} \"{title}\" by {entry['author']}: merged on Helix ({args.strategy}) "
-        f"at {format_when(datetime.now(timezone.utc).isoformat())}; commercial GitHub updated"
+        return False, f"{label}: NOT sent to Helix (see messages above)"
+    helix_prs, _ = repo.helix_prs().list_same_repo(entry["branch"], "open")
+    where = f"Helix PR #{helix_prs[0]['number']} {helix_prs[0]['url']}" if helix_prs else "Helix"
+    return True, f"{label}: sent to {where}; it needs approval on Helix before it merges"
+
+
+def _merge_pr(repo, config, args, entry, label):
+    shared = dict(vars(args), json=False, only=[], repo_specs=[], gsa_pr=entry["number"])
+    land_args = argparse.Namespace(
+        **shared, helix_pr=entry["helix_pr"], expected_helix_head=entry["helix_head"],
+        expected_helix_base=entry["helix_base"],
     )
+    if run_land(land_args, config, [repo]) != 0:
+        return False, f"{label}: NOT merged on Helix (see messages above)"
+    names = ", ".join(a["login"] for a in entry["approvers"])
+    return True, (
+        f"{label}: merged on Helix as PR #{entry['helix_pr']} ({args.strategy}, approved by "
+        f"{names}) at {format_when(datetime.now(timezone.utc).isoformat())}; "
+        "commercial GitHub updated"
+    )
+
+
+def _finish_pr(repo, config, args, entry, label):
+    shared = dict(vars(args), json=False, only=[], repo_specs=[], gsa_pr=entry["number"])
+    land_args = argparse.Namespace(
+        **shared, helix_pr=entry["helix_pr"], expected_helix_base=entry["helix_base"]
+    )
+    if run_land(land_args, config, [repo]) != 0:
+        return False, f"{label}: commercial GitHub NOT updated (see messages above)"
+    return True, (
+        f"{label}: was already merged on Helix as PR #{entry['helix_pr']}; "
+        "commercial GitHub updated"
+    )
+
+
+def _ship_pr(repo, config, args, entry):
+    """Send one GSA PR to Helix, or merge it there if Helix approved it. (ok, line)."""
+    label = f"PR #{entry['number']} \"{entry['title']}\" by {entry['author']}"
+    if args.dry_run:
+        if entry["action"] == MERGE:
+            return True, f"{label}: would merge Helix PR #{entry['helix_pr']}"
+        if entry["action"] == FINISH:
+            return True, f"{label}: would update commercial GitHub from Helix PR #{entry['helix_pr']}"
+        return True, f"{label}: would send to Helix for review"
+    if entry["action"] == MERGE:
+        return _merge_pr(repo, config, args, entry, label)
+    if entry["action"] == FINISH:
+        return _finish_pr(repo, config, args, entry, label)
+    return _send_pr(repo, config, args, entry, label)
 
 
 def run_update(args, config, repos):
@@ -2202,7 +2394,9 @@ def run_update(args, config, repos):
             # Local clones still follow their upstream when nothing is copied.
             repo.fast_forward_tracking_branches()
         if choice in (COPY_TO_HELIX, COPY_BOTH):
-            for entry in plan["approved"]:
+            for entry in plan["ready"]:
+                if entry["action"] == WAIT:
+                    continue
                 sent, line = _ship_pr(repo, config, args, entry)
                 record.setdefault("sent_to_helix", []).append(line)
                 results.append(f"{repo.gsa_slug} {line}")
@@ -2326,7 +2520,7 @@ def _configure_pr_subparsers(sub):
     )
     update.add_argument(
         "--yes", "-y", action="store_true",
-        help="send approved PRs to Helix without asking to confirm",
+        help="send PRs to Helix and merge Helix-approved PRs without asking to confirm",
     )
     _add_merge_strategy(update)
 

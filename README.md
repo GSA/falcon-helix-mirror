@@ -159,13 +159,15 @@ folder.
    ```text
    What do you want to copy?
      1) Copy Helix (github.helix.gsa.gov) -> commercial GitHub (github.com/GSA): 1 branch(es), 2 commit(s) listed above
-     2) Copy commercial GitHub (github.com/GSA) -> Helix (github.helix.gsa.gov): send the 1 approved PR(s) listed above to Helix and merge them there
+     2) Copy commercial GitHub (github.com/GSA) -> Helix (github.helix.gsa.gov): send 1 PR(s) to Helix for review and merge 1 PR(s) approved on Helix, as listed above
      3) Both of the above
      4) Nothing. Change nothing on Helix or commercial GitHub.
    Type a number (1-4):
    ```
 
-4. Type `y` if `helix-sync` asks to confirm sending approved PRs to Helix.
+4. If `helix-sync` shows the `[y/N]` prompt with that same Helix action text,
+   type `y` to confirm. Menu option 2 and the `[y/N]` prompt can also include
+   `update commercial GitHub for N PR(s) already merged on Helix`.
 
 ### What `helix-sync` checks and prints
 
@@ -174,17 +176,33 @@ for new organizations or repositories. It never creates GSA repositories. It
 fetches all branches and tags from both remotes. Teammate branches appear as
 `origin/<branch>` in `~/falcon`.
 
+Mirror PRs do not need an approval on commercial GitHub. Every open mirror PR
+that is not in `NOT SENT` below is **ready**.
+
 For each repository, `helix-sync` prints:
 
 - **New on Helix**: new or ahead branches, new tags, and commits with short SHA
   (short commit ID), author, date and time, and subject.
-- **Approved mirror PRs ready for Helix**: PR title, author, opened and updated
-  times, approver and approval time, and commits. An **approved** PR has a
-  GitHub review approval on its current head commit (the latest commit on the PR
-  branch) on the GSA mirror.
-- **Open PRs not ready for Helix**: draft PRs, PRs from a fork, PRs with changes
-  requested, PRs with no approval, or PRs whose approval is older than the last
-  push. `helix-sync` skips these PRs.
+- **Ready mirror PRs**: PR title, author, opened and updated times, Helix PR
+  status (and Helix approver when approved), and commits. Each ready PR appears
+  in one of four lists:
+  - **PRs `to send to Helix for review`**: no Helix PR exists yet, or the Helix
+    branch has older commits. When `helix-sync` sends the PR, it pushes the
+    branch and opens or updates the Helix PR. Any older Helix approval no longer
+    counts.
+  - **PRs `approved on Helix, ready to merge there`**: a Helix review approves
+    the current head commit (latest PR commit). No Helix review requests
+    changes.
+  - **PRs `already on Helix, waiting for a Helix approval`**: the Helix PR has
+    the current commits and waits for a Helix approval. `helix-sync` does
+    nothing for these PRs.
+  - **PRs `already merged on Helix; commercial GitHub still needs the update`**:
+    someone merged the Helix PR directly on Helix.
+- **Open PRs not sent (`NOT SENT`)**: draft PRs and PRs from a fork, with the
+  reason. `helix-sync` also lists a PR here if its branch has more than one open
+  Helix PR. It also lists a PR here if the Helix PR targets a different base
+  branch than the mirror PR. Mark a draft PR "Ready for review" on commercial
+  GitHub to send it.
 - **GSA branches with no PR**: mirror branches that have commits not on Helix
   and no open PR.
 - **Changed on both sides**: diverged branches (branches with different new
@@ -198,9 +216,22 @@ For each repository, `helix-sync` prints:
   (overwrites remote history), merges, or deletes branches. It skips any
   checked-out branch that has uncommitted changes. It never moves a local branch
   that has its own commits.
-- **Commercial GitHub -> Helix**: pushes each approved mirror PR branch to
-  Helix, opens and merges a Helix PR, and updates the GSA mirror.
-- **Both**: copies Helix -> commercial GitHub, then sends approved PRs to Helix.
+- **Commercial GitHub -> Helix**: sends ready PRs to Helix for review, merges
+  Helix-approved PRs, and updates commercial GitHub for PRs already merged on
+  Helix:
+  - For each PR to send, `helix-sync` pushes the branch to Helix and opens or
+    updates the Helix PR.
+  - `helix-sync` merges a PR on Helix (with the chosen strategy) only after a
+    reviewer approves it on Helix.
+  - Just before the merge, `helix-sync` checks the Helix PR again to confirm its
+    head commit and approval.
+  - Then `helix-sync` updates commercial GitHub, and the mirror PR shows as
+    merged.
+  - For a PR already merged on Helix, `helix-sync` only updates commercial
+    GitHub from Helix and marks the mirror PR merged. It opens no new Helix PR
+    and needs no new approval.
+- **Both**: copies Helix -> commercial GitHub, then runs Commercial GitHub ->
+  Helix.
 - **Nothing**: changes nothing on Helix or commercial GitHub.
 
 At the end, `helix-sync` prints a summary of what it sent, who authored each
@@ -210,7 +241,7 @@ change, and when each PR merged on Helix.
 
 - `--copy helix-to-github|github-to-helix|both|none`: choose the copy direction
   without the menu.
-- `--yes`: send approved PRs to Helix without the confirmation prompt.
+- `--yes`: do the Helix work without the confirmation prompt.
 - `--squash` or `--rebase`: combine PR commits into one commit (`--squash`) or
   replay them onto the base branch (`--rebase`) on Helix. The default is a merge
   commit (`--merge`).
@@ -223,7 +254,7 @@ copies **Helix -> commercial GitHub** only:
 0 * * * * /path/to/helix-mirror/update.sh >> ~/helix-mirror.log 2>&1
 ```
 
-Unattended runs never send changes to Helix unless you pass
+Unattended runs never change Helix unless you pass
 `--copy github-to-helix --yes`.
 
 ## Working on a repository
@@ -231,13 +262,16 @@ Unattended runs never send changes to Helix unless you pass
 Helix is the source of truth for every mirrored branch. **Never merge a PR
 directly on `github.com`.**
 
-Follow these steps to review and ship a change through the GSA mirror:
+Follow these steps to review and merge a change through the GSA mirror:
 
 1. Push your feature branch to `origin` (the `GSA/falcon-<repo>` mirror).
-2. Open a PR on `github.com`.
-3. Have a teammate approve the current head commit on `github.com`.
-4. Run `helix-sync ship` to send and merge approved PRs on Helix.
-5. Type `y` at the confirmation prompt.
+2. Open a mirror PR on `github.com` (keep it as a draft while you work on it).
+3. Mark the mirror PR "Ready for review" when your changes are complete.
+4. Run `helix-sync ship`, then type `y` at the `[y/N]` prompt. `helix-sync`
+   pushes the branch and opens or updates the Helix PR for review.
+5. Ask a reviewer to approve the current head commit on the Helix PR.
+6. Run `helix-sync ship` again, then type `y` at the `[y/N]` prompt.
+   `helix-sync` merges the PR on Helix and updates commercial GitHub.
 
 ### `helix-sync` commands
 
@@ -245,7 +279,7 @@ Follow these steps to review and ship a change through the GSA mirror:
 # Compare both sides and ask what to copy (same as ./update.sh):
 helix-sync
 
-# Send and merge approved mirror PRs on Helix (lists them and asks once):
+# Send ready mirror PRs to Helix for review and merge Helix-approved PRs (lists them and asks once):
 helix-sync ship
 helix-sync ship my-service --squash
 

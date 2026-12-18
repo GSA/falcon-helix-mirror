@@ -652,7 +652,7 @@ class PromoteAndLandTests(_CommandLineBase):
         self.invoke("status")
         self.commit_upstream("upstream change")
         self.push_feature_to_gsa("feat/ready", "ready.txt")
-        self.approve(self.open_fake_pr("github.invalid", "GSA/app", "feat/ready"))
+        self.open_fake_pr("github.invalid", "GSA/app", "feat/ready")
 
         code, output = self.invoke("update")
         self.assertEqual(code, 0, output)
@@ -664,28 +664,184 @@ class PromoteAndLandTests(_CommandLineBase):
         self.assertEqual(code, 0, output)
         self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/ready"))
 
-    def test_ship_sends_only_prs_approved_at_their_current_head(self):
+    def helix_pr_for(self, branch):
+        matches = [
+            pr for pr in self.prs.get(("helix.invalid", "ORG/app"), [])
+            if pr["headRefName"] == branch and pr["state"] == "OPEN"
+        ]
+        return matches[0] if matches else None
+
+    def test_ship_sends_ready_prs_and_merges_only_after_helix_approval(self):
         self.invoke("status")
-        ready_head = self.push_feature_to_gsa("feat/ready", "ready.txt")
+        first_head = self.push_feature_to_gsa("feat/ready", "ready.txt", "v1\n")
         ready = self.open_fake_pr("github.invalid", "GSA/app", "feat/ready", title="Ready")
-        self.approve(ready)
-        old_head = self.push_feature_to_gsa("feat/stale", "stale.txt", "v1\n")
-        stale = self.open_fake_pr("github.invalid", "GSA/app", "feat/stale", title="Stale")
-        self.approve(stale, oid=old_head)
-        self.push_feature_to_gsa("feat/stale", "stale.txt", "v1\nv2\n")
         self.push_feature_to_gsa("feat/draft", "draft.txt")
         draft = self.open_fake_pr("github.invalid", "GSA/app", "feat/draft", title="Draft")
         draft["isDraft"] = True
-        self.approve(draft)
 
-        code, output = self.invoke("update", "--copy", "github-to-helix", "--yes")
+        # No GitHub approval is needed to send; drafts stay on GitHub.
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        code, output = self.invoke(*ship)
         self.assertEqual(code, 0, output)
-        self.assertEqual(ready["state"], "MERGED")
-        self.assertTrue(self.bare_is_ancestor(self.helix, ready_head, "refs/heads/master"))
-        self.assertEqual(self.helix_tip(), self.gsa_tip())
-        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/stale"))
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/ready"), first_head)
+        helix_pr = self.helix_pr_for("feat/ready")
+        self.assertIsNotNone(helix_pr)
         self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/draft"))
-        self.assertEqual((stale["state"], draft["state"]), ("OPEN", "OPEN"))
+
+        # Without a Helix approval, nothing merges.
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual((helix_pr["state"], ready["state"]), ("OPEN", "OPEN"))
+
+        # A Helix approval of an older head does not merge the newer commits.
+        self.approve(helix_pr)
+        new_head = self.push_feature_to_gsa("feat/ready", "ready.txt", "v1\nv2\n")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/feat/ready"), new_head)
+        self.assertEqual(helix_pr["state"], "OPEN")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual(helix_pr["state"], "OPEN")
+
+        self.approve(helix_pr)
+        code, output = self.invoke(*ship)
+        self.assertEqual(code, 0, output)
+        self.assertEqual((helix_pr["state"], ready["state"]), ("MERGED", "MERGED"))
+        self.assertTrue(self.bare_is_ancestor(self.helix, new_head, "refs/heads/master"))
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertEqual(draft["state"], "OPEN")
+
+    def test_ship_does_not_merge_commits_pushed_after_the_helix_approval_check(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/race", "race.txt", "v1\n")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/race")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        helix_pr = self.helix_pr_for("feat/race")
+        self.approve(helix_pr)
+
+        real_land = sync.run_land
+
+        def land_after_new_push(args, config, repos):
+            # Someone pushes to both sides after the plan was shown.
+            new_head = self.push_feature_to_gsa("feat/race", "race.txt", "v1\nsneaky\n")
+            run(["git", f"--git-dir={self.gsa}", "push", "-q", str(self.helix),
+                 f"{new_head}:refs/heads/feat/race"])
+            return real_land(args, config, repos)
+
+        with patch.object(sync, "run_land", side_effect=land_after_new_push):
+            code, output = self.invoke(*ship)
+        self.assertEqual(code, 1, output)
+        self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
+
+    def test_ship_does_not_merge_when_a_branch_has_two_open_helix_prs(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/two", "two.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/two")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        first = self.helix_pr_for("feat/two")
+        second = self.open_fake_pr("helix.invalid", "ORG/app", "feat/two", title="Other base")
+        self.approve(first)
+        self.approve(second)
+
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual(
+            (first["state"], second["state"], gsa_pr["state"]), ("OPEN", "OPEN", "OPEN")
+        )
+
+    def test_ship_does_not_merge_into_a_base_the_mirror_pr_no_longer_targets(self):
+        self.invoke("status")
+        run(["git", f"--git-dir={self.helix}", "branch", "release", "master"])
+        self.invoke("update")
+        self.push_feature_to_gsa("feat/moved", "moved.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/moved")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        helix_pr = self.helix_pr_for("feat/moved")
+        self.approve(helix_pr)
+        gsa_pr["baseRefName"] = "release"
+        master_before = self.bare_rev(self.helix, "refs/heads/master")
+
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/master"), master_before)
+
+    def test_ship_does_not_merge_while_a_helix_reviewer_requests_changes(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/blocked", "blocked.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/blocked")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        helix_pr = self.helix_pr_for("feat/blocked")
+        self.approve(helix_pr)
+        helix_pr["reviews"].append({
+            "author": {"login": "second-reviewer"},
+            "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-12-18T16:00:00Z",
+            "commit": {"oid": helix_pr["headRefOid"]},
+        })
+        master_before = self.bare_rev(self.helix, "refs/heads/master")
+
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/master"), master_before)
+
+    def test_ship_updates_github_for_a_pr_merged_directly_on_helix(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/done", "done.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/done")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        helix_pr = self.helix_pr_for("feat/done")
+        self.perform_helix_merge(helix_pr, "merge")
+
+        code, output = self.invoke(*ship)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(gsa_pr["state"], "MERGED")
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertEqual(len(self.prs[("helix.invalid", "ORG/app")]), 1)
+
+    def test_ship_does_not_finish_a_pr_merged_on_helix_into_another_base(self):
+        self.invoke("status")
+        run(["git", f"--git-dir={self.helix}", "branch", "release", "master"])
+        self.invoke("update")
+        self.push_feature_to_gsa("feat/elsewhere", "elsewhere.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/elsewhere")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.perform_helix_merge(self.helix_pr_for("feat/elsewhere"), "merge")
+        gsa_pr["baseRefName"] = "release"
+
+        self.invoke(*ship)
+        self.assertEqual(gsa_pr["state"], "OPEN")
+        self.assertFalse(gsa_pr["comments"])
+        release_prs = [
+            pr for pr in self.prs[("helix.invalid", "ORG/app")]
+            if pr["baseRefName"] == "release" and pr["state"] == "OPEN"
+        ]
+        self.assertEqual(len(release_prs), 1)
+
+    def test_ship_does_not_merge_when_the_mirror_pr_is_retargeted_during_the_run(self):
+        self.invoke("status")
+        run(["git", f"--git-dir={self.helix}", "branch", "release", "master"])
+        self.invoke("update")
+        self.push_feature_to_gsa("feat/late", "late.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/late")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        helix_pr = self.helix_pr_for("feat/late")
+        self.approve(helix_pr)
+        master_before = self.bare_rev(self.helix, "refs/heads/master")
+        real_land = sync.run_land
+
+        def retarget_then_land(args, config, repos):
+            gsa_pr["baseRefName"] = "release"
+            return real_land(args, config, repos)
+
+        with patch.object(sync, "run_land", side_effect=retarget_then_land):
+            code, output = self.invoke(*ship)
+        self.assertEqual(code, 1, output)
+        self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
+        self.assertEqual(self.bare_rev(self.helix, "refs/heads/master"), master_before)
 
     def test_promote_uses_the_clone_the_shell_is_in(self):
         self.invoke("status")

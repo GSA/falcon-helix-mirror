@@ -4,7 +4,7 @@
 # Usage:
 #   helix-sync [REPO ...]            check both sides, show who changed what and when,
 #                                    then ask which way to copy (same as ./update.sh)
-#   helix-sync ship [REPO ...]       send APPROVED mirror PRs to Helix and merge them
+#   helix-sync ship [REPO ...]       send ready (non-draft) mirror PRs to Helix; merge those approved on Helix
 #                                    (lists them first and asks once; --yes skips asking)
 #   helix-sync status [-v]           show differences; change nothing
 #   helix-sync promote PR            send one mirror PR to Helix  } run inside ~/falcon/<repo>,

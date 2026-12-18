@@ -3,7 +3,7 @@
 # show what is new on each side (branches, commits, PRs, authors, dates), and
 # ask which way to copy:
 #   - Helix -> commercial GitHub: fast-forward the GSA mirrors and ~/falcon clones.
-#   - Commercial GitHub -> Helix: send APPROVED mirror PRs to Helix and merge them.
+#   - Commercial GitHub -> Helix: send ready (non-draft) mirror PRs to Helix; merge PRs approved on Helix.
 # Without a terminal (cron), it only copies Helix -> commercial GitHub.
 # Checks privacy of each synced mirror, never scans for new Helix repositories,
 # and never creates GSA repositories. Pass a repository name (or --repo) to
