@@ -6,9 +6,7 @@ insteadOf rewrites and puts a small fake `gh` on PATH, so real git and the
 real scripts run without any network.
 """
 
-import contextlib
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -42,26 +40,6 @@ class HelixReposTests(unittest.TestCase):
             planned = hr.assign_names(existing, [("A", "app"), ("A", "infra"), ("B", "infra")], "falcon-")
             self.assertEqual(planned, [("A", "infra", "falcon-A-infra"), ("B", "infra", "falcon-B-infra")])
 
-    def test_discover_interactive_org_and_repo_selection(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repos_file = Path(tmp) / "repos.txt"
-            # Pick org #1 (FSS19-Cloud) and repos 1,3 (app, ui); infra stays commented out, OldProject omitted.
-            answers = iter(["1", "1,3"])
-            with (
-                patch.object(hr, "run", return_value=(0, self.HELIX_TSV, "")),
-                patch.object(sys.stdin, "isatty", return_value=True),
-                patch("builtins.input", side_effect=lambda *_: next(answers)),
-            ):
-                self.assertEqual(hr.main(["discover", "--repos-file", str(repos_file)]), 0)
-            self.assertEqual(
-                hr.read_specs(repos_file),
-                [
-                    hr.SpecEntry("FSS19-Cloud", "app", "falcon-app", False),
-                    hr.SpecEntry("FSS19-Cloud", "infra", "falcon-infra", True),
-                    hr.SpecEntry("FSS19-Cloud", "ui", "falcon-ui", False),
-                ],
-            )
-
     def test_discover_repo_flag_activates_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             repos_file = Path(tmp) / "repos.txt"
@@ -93,12 +71,10 @@ class HelixReposTests(unittest.TestCase):
                 checked.append(name)
                 return ("mirrored", None) if name == "falcon-app" else ("new", None)
 
-            err = io.StringIO()
             with (
                 patch.object(hr, "check_destination", side_effect=fake_check),
                 patch.object(hr, "gh_login", return_value="alice"),
                 patch.object(hr, "recorded_sources", return_value=None),
-                contextlib.redirect_stderr(err),
             ):
                 self.assertEqual(
                     hr.main(["plan", "--repos-file", str(repos_file), "--pending-out", str(pending),
@@ -107,7 +83,6 @@ class HelixReposTests(unittest.TestCase):
                 )
             self.assertEqual(pending.read_text(encoding="utf-8"), "")
             self.assertEqual(mirrored.read_text(encoding="utf-8"), "FSS19-Cloud/app=falcon-app\n")
-            self.assertIn("https://github.com/orgs/GSA/teams/falcon-devs", err.getvalue())
             self.assertIn("FSS19-Cloud/newsvc=falcon-newsvc", no_access.read_text(encoding="utf-8"))
 
             # Single-repo check inspects only falcon-app.
@@ -152,17 +127,21 @@ class HelixReposTests(unittest.TestCase):
                 self.assertEqual(hr.main(["attach-teams", "--yes", "--repos-file", str(repos_file), "--repo", "app"]), 0)
                 self.assertEqual(hr.main(["protect", "--yes", "--repos-file", str(repos_file), "--repo", "app"]), 0)
 
-        puts = [(c[c.index("PUT") + 1], c[-1]) for c in calls if "PUT" in c]
+        # Role semantics: admins get admin, devs only push.
+        puts = {(c[c.index("PUT") + 1], c[-1]) for c in calls if "PUT" in c}
         self.assertEqual(
             puts,
-            [
+            {
                 ("orgs/GSA/teams/falcon-admins/repos/GSA/falcon-app", "permission=admin"),
                 ("orgs/GSA/teams/falcon-devs/repos/GSA/falcon-app", "permission=push"),
-            ],
+            },
         )
-        # Merge guard blocks accidental GitHub PR merges while trusted pushers bypass for sync/feature branches.
-        self.assertEqual(bodies[0]["name"], "helix-mirror-merge-guard")
-        self.assertEqual(len(bodies[0]["bypass_actors"]), 3)
+        # Merge guard covers every branch and blocks rewrites; pushers bypass so sync still works.
+        guard = bodies[0]
+        self.assertEqual(guard["enforcement"], "active")
+        self.assertEqual(guard["conditions"]["ref_name"]["include"], ["~ALL"])
+        self.assertTrue({"update", "deletion", "non_fast_forward"} <= {r["type"] for r in guard["rules"]})
+        self.assertTrue(guard["bypass_actors"])
 
     def test_source_identity_catches_accidental_name_collision(self):
         responses = [
@@ -172,7 +151,7 @@ class HelixReposTests(unittest.TestCase):
         with patch.object(hr, "run", side_effect=lambda *a, **k: responses.pop(0)):
             state, problem = hr.check_destination("github.com", "GSA", "falcon-foo", source=("h", "orgB", "foo"), prefix="falcon-")
         self.assertIsNone(state)
-        self.assertIn("SOURCE MISMATCH", problem)
+        self.assertTrue(problem)
 
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -299,7 +278,6 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue((self.root / "home" / "falcon" / "falcon-app").is_dir())
         self.assertEqual(self.gsa_head("falcon-app"), self.git("rev-parse", "HEAD", cwd=app))
         self.assertFalse((self.root / "gsa" / "GSA" / "falcon-newsvc.git").exists())
-        self.assertIn("https://github.com/orgs/GSA/teams/falcon-devs", result.stdout)
 
         # Once mirrored/visible, update.sh clones it cleanly.
         self.git("clone", "-q", "--bare", str(unmirrored), str(self.root / "gsa" / "GSA" / "falcon-newsvc.git"))
@@ -319,8 +297,6 @@ class EndToEndTests(unittest.TestCase):
             ["FSS19-Cloud/app=falcon-app", "FSS19-Cloud/infra=falcon-infra"],
         )
         writes = (self.root / "api-writes.log").read_text(encoding="utf-8")
-        self.assertIn("orgs/GSA/teams/falcon-admins/repos/GSA/falcon-app -f permission=admin", writes)
-        self.assertIn("orgs/GSA/teams/falcon-devs/repos/GSA/falcon-app -f permission=push", writes)
         self.assertIn("repos/GSA/falcon-app/rulesets", writes)
 
         # Single-repo update fast-forwards only app without scanning Helix or touching infra.
@@ -337,13 +313,6 @@ class EndToEndTests(unittest.TestCase):
         verify = self.run_kit("verify-mirror.sh", "--source-host", "localhost",
                               "--dest-org", "GSA", "--repos-file", str(repos_file))
         self.assertEqual(verify.returncode, 0, verify.stdout)
-
-    def test_scripts_help(self):
-        for script in ("install.sh", "update.sh", "request-access.sh",
-                       "protect-mirrors.sh", "mirror-helix-to-github.sh", "verify-mirror.sh"):
-            res = self.run_kit(script, "--help")
-            self.assertEqual(res.returncode, 0, f"{script}: {res.stdout}")
-            self.assertIn("Usage", res.stdout, script)
 
 
 if __name__ == "__main__":

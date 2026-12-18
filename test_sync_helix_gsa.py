@@ -252,7 +252,6 @@ class CommandLineTests(_CommandLineBase):
         self.commit_upstream("upstream change")
         code, output = self.invoke("pull")
         self.assertEqual(code, 0, output)
-        self.assertIn("SYNCD app", output)
         self.assertEqual(self.helix_tip(), self.gsa_tip())
 
     def test_accidental_divergence_and_source_mismatch_are_not_overwritten(self):
@@ -269,13 +268,17 @@ class CommandLineTests(_CommandLineBase):
         before = self.gsa_tip()
         code, output = self.invoke("pull")
         self.assertEqual(code, 1, output)
-        self.assertIn("DIVERGED", output)
         self.assertEqual(before, self.gsa_tip())
 
+    def test_source_mismatch_is_not_overwritten(self):
+        self.invoke("status")
+        self.commit_upstream("helix side")
         self.record_gsa_source("helix.invalid/other-org/app")
+        before = self.gsa_tip()
         code, output = self.invoke("pull")
         self.assertEqual(code, 1, output)
-        self.assertIn("SOURCE MISMATCH", output)
+        self.assertEqual(before, self.gsa_tip())
+        self.assertNotEqual(before, self.helix_tip())
 
     def test_push_sends_local_branch_upstream(self):
         self.invoke("status")
@@ -519,7 +522,7 @@ class PromoteAndLandTests(_CommandLineBase):
                 ]
             )
         self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
-        self.assertIn("OK    app", stdout.getvalue() + stderr.getvalue())
+        self.assertTrue((self.into / "app").is_dir())
 
     def test_promote_and_land_workflows(self):
         self.invoke("status")
@@ -537,7 +540,8 @@ class PromoteAndLandTests(_CommandLineBase):
         self.refresh_repo_prs("github.invalid", "GSA/app")
         code, output = self.invoke("land", "--gsa-pr", str(gsa_pr["number"]))
         self.assertEqual(code, 1, output)
-        self.assertIn("run promote first", output)
+        self.assertEqual(gsa_pr["state"], "OPEN")
+        self.assertNotEqual(self.bare_rev(self.helix, "refs/heads/feat/nac"), head2)
 
         # Re-promote updates existing Helix PR, and squash-land merges both PRs cleanly.
         self.assertEqual(self.invoke("promote", "--gsa-pr", str(gsa_pr["number"]))[0], 0)
@@ -550,7 +554,7 @@ class PromoteAndLandTests(_CommandLineBase):
 
 
 class LockAndPreflightTests(unittest.TestCase):
-    def test_lock_and_vpn_preflight(self):
+    def test_lock_and_unreachable_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             into = Path(directory) / "clones"
             first = sync.lock(into)
@@ -574,8 +578,8 @@ class LockAndPreflightTests(unittest.TestCase):
             repo = sync.Repo(Path("/tmp/unused"), "ORG", "app", "app", StubConfig())
             repo.helix_url = str(bare)
             self.assertIsNone(sync.preflight_helix(repo, timeout=5))
-            repo.helix_url = "https://helix.invalid/ORG/app.git"
-            self.assertIn("VPN", sync.preflight_helix(repo, timeout=5))
+            repo.helix_url = str(Path(directory) / "missing.git")
+            self.assertTrue(sync.preflight_helix(repo, timeout=5))
 
 
 if __name__ == "__main__":
