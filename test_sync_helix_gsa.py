@@ -731,6 +731,7 @@ class PromoteAndLandTests(_CommandLineBase):
             code, output = self.invoke(*ship)
         self.assertEqual(code, 1, output)
         self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
+        self.assertIn("changed since the list was shown", output.split("Summary")[-1])
 
     def test_ship_does_not_merge_when_a_branch_has_two_open_helix_prs(self):
         self.invoke("status")
@@ -842,6 +843,36 @@ class PromoteAndLandTests(_CommandLineBase):
         self.assertEqual(code, 1, output)
         self.assertEqual((helix_pr["state"], gsa_pr["state"]), ("OPEN", "OPEN"))
         self.assertEqual(self.bare_rev(self.helix, "refs/heads/master"), master_before)
+
+    def test_update_reports_a_local_checkout_it_could_not_move(self):
+        self.invoke("status")
+        clone = self.into / "app"
+        (clone / "f").write_text("uncommitted\n", encoding="utf-8")
+        self.commit_upstream("upstream change")
+
+        code, output = self.invoke("update")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertIn("local master has uncommitted changes", output.split("Summary")[-1])
+
+    def test_ship_summary_keeps_warnings_from_a_successful_merge(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/warn", "warn.txt")
+        self.open_fake_pr("github.invalid", "GSA/app", "feat/warn")
+        ship = ("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(self.invoke(*ship)[0], 0)
+        self.approve(self.helix_pr_for("feat/warn"))
+        real_land = sync.run_land
+
+        def land_with_warning(args, config, repos):
+            code = real_land(args, config, repos)
+            sync.log("    warning: could not restore origin/feat/warn: rejected")
+            return code
+
+        with patch.object(sync, "run_land", side_effect=land_with_warning):
+            code, output = self.invoke(*ship)
+        self.assertEqual(code, 0, output)
+        self.assertIn("could not restore origin/feat/warn", output.split("Summary")[-1])
 
     def test_promote_uses_the_clone_the_shell_is_in(self):
         self.invoke("status")

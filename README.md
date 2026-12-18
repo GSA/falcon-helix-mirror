@@ -176,37 +176,43 @@ for new organizations or repositories. It never creates GSA repositories. It
 fetches all branches and tags from both remotes. Teammate branches appear as
 `origin/<branch>` in `~/falcon`.
 
-Mirror PRs do not need an approval on commercial GitHub. Every open mirror PR
-that is not in `NOT SENT` below is **ready**.
+Mirror PRs do not need an approval on commercial GitHub. For each repository,
+`helix-sync` prints a compact report with no URLs:
 
-For each repository, `helix-sync` prints:
+```text
+my-service   (Helix ORG/my-service <-> GitHub GSA/falcon-my-service)
+  From Helix:
+    master  1 commit  Pat  Dec 18 3:26 PM  Fix totals
+  To Helix:
+    merge  #3  date-parser     Fix the date parser  pat  Helix #5 approved by sam
+    send   #4  nightly-report  Add nightly report   lee  1 commit
+    wait   #1  ui-tweaks       Tweak the UI         pat  Helix #4 not approved yet
+    skip   #2  spike           Try a new parser     lee  draft
+  GitHub branches with no PR (not sent):
+    ...
+  Changed on both sides (not copied):
+    ...
+```
 
-- **New on Helix**: new or ahead branches, new tags, and commits with short SHA
-  (short commit ID), author, date and time, and subject.
-- **Ready mirror PRs**: PR title, author, opened and updated times, Helix PR
-  status (and Helix approver when approved), and commits. Each ready PR appears
-  in one of four lists:
-  - **PRs `to send to Helix for review`**: no Helix PR exists yet, or the Helix
-    branch has older commits. When `helix-sync` sends the PR, it pushes the
-    branch and opens or updates the Helix PR. Any older Helix approval no longer
-    counts.
-  - **PRs `approved on Helix, ready to merge there`**: a Helix review approves
-    the current head commit (latest PR commit). No Helix review requests
-    changes.
-  - **PRs `already on Helix, waiting for a Helix approval`**: the Helix PR has
-    the current commits and waits for a Helix approval. `helix-sync` does
-    nothing for these PRs.
-  - **PRs `already merged on Helix; commercial GitHub still needs the update`**:
-    someone merged the Helix PR directly on Helix.
-- **Open PRs not sent (`NOT SENT`)**: draft PRs and PRs from a fork, with the
-  reason. `helix-sync` also lists a PR here if its branch has more than one open
-  Helix PR. It also lists a PR here if the Helix PR targets a different base
-  branch than the mirror PR. Mark a draft PR "Ready for review" on commercial
-  GitHub to send it.
-- **GSA branches with no PR**: mirror branches that have commits not on Helix
-  and no open PR.
-- **Changed on both sides**: diverged branches (branches with different new
-  commits on Helix and GSA). A person must fix these manually.
+`helix-sync` drops branch prefixes such as `feature/` and cuts branch names to
+28 characters. Pass `-v` (`--verbose`) to list each commit under each line and
+show step-by-step output. Without `-v`, step output appears only when a step
+fails.
+
+- **From Helix**: new or ahead branches and new tags on Helix.
+- **To Helix**: open mirror PRs, each with its action:
+  - `merge`: approved on Helix at the current head commit (no changes
+    requested).
+  - `send`: no Helix PR yet, or new commits for an existing Helix PR (older
+    Helix approvals no longer count).
+  - `finish`: already merged on Helix; only commercial GitHub needs the update.
+  - `wait`: on Helix, not approved yet (`helix-sync` does nothing).
+  - `skip`: draft (mark "Ready for review" to send), from a fork, 2+ open Helix
+    PRs, or the Helix PR targets a different base branch.
+- **GitHub branches with no PR (not sent)**: mirror branches ahead of Helix with
+  no open PR.
+- **Changed on both sides (not copied)**: diverged branches that a person must
+  fix manually.
 
 ### What each copy direction does
 
@@ -216,26 +222,31 @@ For each repository, `helix-sync` prints:
   (overwrites remote history), merges, or deletes branches. It skips any
   checked-out branch that has uncommitted changes. It never moves a local branch
   that has its own commits.
-- **Commercial GitHub -> Helix**: sends ready PRs to Helix for review, merges
-  Helix-approved PRs, and updates commercial GitHub for PRs already merged on
-  Helix:
-  - For each PR to send, `helix-sync` pushes the branch to Helix and opens or
-    updates the Helix PR.
-  - `helix-sync` merges a PR on Helix (with the chosen strategy) only after a
-    reviewer approves it on Helix.
-  - Just before the merge, `helix-sync` checks the Helix PR again to confirm its
-    head commit and approval.
-  - Then `helix-sync` updates commercial GitHub, and the mirror PR shows as
-    merged.
-  - For a PR already merged on Helix, `helix-sync` only updates commercial
-    GitHub from Helix and marks the mirror PR merged. It opens no new Helix PR
-    and needs no new approval.
+- **Commercial GitHub -> Helix**: runs the `merge`, `send`, and `finish` actions
+  from `To Helix`:
+  - `send`: pushes the branch to Helix and opens or updates the Helix PR.
+  - `merge`: checks the Helix PR again right before merge, then merges on Helix
+    with the chosen strategy. It updates commercial GitHub, and the mirror PR
+    shows merged.
+  - `finish`: updates commercial GitHub from Helix and marks the mirror PR
+    merged (opens no new Helix PR and needs no new approval).
 - **Both**: copies Helix -> commercial GitHub, then runs Commercial GitHub ->
   Helix.
 - **Nothing**: changes nothing on Helix or commercial GitHub.
 
-At the end, `helix-sync` prints a summary of what it sent, who authored each
-change, and when each PR merged on Helix.
+At the end, `helix-sync` prints one timestamp and groups the summary by
+repository:
+
+```text
+Summary   Fri Dec 18 2026, 3:26 PM EST
+  my-service
+    copied   master  1 commit             by Pat
+    merged   #3      Fix the date parser  Helix #5 (merge), approved by sam
+    sent     #4      Add nightly report   Helix #6
+    waiting  #1      Tweak the UI         Helix #4 not approved yet
+    skipped  #2      Try a new parser     draft
+    FAILED   #7      ...                  <reason>
+```
 
 ### Options and unattended runs (`cron`)
 
