@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# One short command for the Helix <-> commercial GitHub sync kit.
+#
+# Usage:
+#   helix-sync [REPO ...]            check both sides, show who changed what and when,
+#                                    then ask which way to copy (same as ./update.sh)
+#   helix-sync ship [REPO ...]       send APPROVED mirror PRs to Helix and merge them
+#                                    (lists them first and asks once; --yes skips asking)
+#   helix-sync status [-v]           show differences; change nothing
+#   helix-sync promote PR            send one mirror PR to Helix  } run inside ~/falcon/<repo>,
+#   helix-sync land PR               merge it on Helix and GSA    } or add --repo NAME
+#   helix-sync push [--pr]           send the checked-out branch to Helix and GSA
+#
+# Options such as --dry-run, --squash and --rebase pass through.
+set -o errexit -o nounset -o pipefail
+KIT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+command="update"
+case "${1:-}" in
+    update|ship|status|pull|push|promote|land) command="$1"; shift ;;
+    -h|--help|help) sed -n '2,/^[^#]/ { /^#/ s/^# \{0,1\}//p; }' "$0"; exit 0 ;;
+esac
+
+case "$command" in
+    update) exec "$KIT_DIR/update.sh" "$@" ;;
+    ship) exec "$KIT_DIR/update.sh" --copy github-to-helix "$@" ;;
+    promote|land)
+        if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+            pr="$1"; shift
+            set -- --gsa-pr "$pr" "$@"
+        fi
+        exec python3 "$KIT_DIR/sync-helix-gsa.py" "$command" "$@"
+        ;;
+    *) exec python3 "$KIT_DIR/sync-helix-gsa.py" "$command" "$@" ;;
+esac

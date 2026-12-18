@@ -129,80 +129,170 @@ If `./install.sh` or `./update.sh` reports `no access` / `ACCESS NEEDED`:
 - Once access is granted, run `./update.sh`. The repositories are cloned and
   dropped from `no-access.txt` automatically.
 
-## 4. Update: pull in new Helix changes
+## 4. Update: compare both sides and copy changes
 
-Update every active repository in `~/.config/helix-mirror/repos.txt`:
+`./install.sh` creates `helix-sync` as a shortcut file in `~/.local/bin`. Add
+`~/.local/bin` to your `PATH` if needed, or run `./update.sh` from the kit
+folder.
 
-```bash
-./update.sh
+1. Run `helix-sync` (or `./update.sh`) to check all active repositories in
+   `~/.config/helix-mirror/repos.txt`:
+
+   ```bash
+   helix-sync
+   ```
+
+   Pass repository names to check only those repositories:
+
+   ```bash
+   helix-sync my-service
+   ./update.sh --repo my-service --repo my-other-service
+   ```
+
+   `helix-sync` accepts `<repo>`, `<helix-org>/<repo>`, `falcon-<repo>`, or
+   `GSA/falcon-<repo>`.
+
+2. Read the report of branches, commits, and pull requests (PRs — requests to
+   review and merge a branch) for each repository.
+3. Type the menu number for the direction you want to copy:
+
+   ```text
+   What do you want to copy?
+     1) Copy Helix (github.helix.gsa.gov) -> commercial GitHub (github.com/GSA): 1 branch(es), 2 commit(s) listed above
+     2) Copy commercial GitHub (github.com/GSA) -> Helix (github.helix.gsa.gov): send the 1 approved PR(s) listed above to Helix and merge them there
+     3) Both of the above
+     4) Nothing. Change nothing on Helix or commercial GitHub.
+   Type a number (1-4):
+   ```
+
+4. Type `y` if `helix-sync` asks to confirm sending approved PRs to Helix.
+
+### What `helix-sync` checks and prints
+
+`helix-sync` verifies that each target mirror is private. It never scans Helix
+for new organizations or repositories. It never creates GSA repositories. It
+fetches all branches and tags from both remotes. Teammate branches appear as
+`origin/<branch>` in `~/falcon`.
+
+For each repository, `helix-sync` prints:
+
+- **New on Helix**: new or ahead branches, new tags, and commits with short SHA
+  (short commit ID), author, date and time, and subject.
+- **Approved mirror PRs ready for Helix**: PR title, author, opened and updated
+  times, approver and approval time, and commits. An **approved** PR has a
+  GitHub review approval on its current head commit (the latest commit on the PR
+  branch) on the GSA mirror.
+- **Open PRs not ready for Helix**: draft PRs, PRs from a fork, PRs with changes
+  requested, PRs with no approval, or PRs whose approval is older than the last
+  push. `helix-sync` skips these PRs.
+- **GSA branches with no PR**: mirror branches that have commits not on Helix
+  and no open PR.
+- **Changed on both sides**: diverged branches (branches with different new
+  commits on Helix and GSA). A person must fix these manually.
+
+### What each copy direction does
+
+- **Helix -> commercial GitHub**: fast-forwards (moves branch pointers forward
+  without a merge commit) GSA branches, tags, and local branches in `~/falcon`
+  that track `origin/<branch>` or `helix/<branch>`. It never force-pushes
+  (overwrites remote history), merges, or deletes branches. It skips any
+  checked-out branch that has uncommitted changes. It never moves a local branch
+  that has its own commits.
+- **Commercial GitHub -> Helix**: pushes each approved mirror PR branch to
+  Helix, opens and merges a Helix PR, and updates the GSA mirror.
+- **Both**: copies Helix -> commercial GitHub, then sends approved PRs to Helix.
+- **Nothing**: changes nothing on Helix or commercial GitHub.
+
+At the end, `helix-sync` prints a summary of what it sent, who authored each
+change, and when each PR merged on Helix.
+
+### Options and unattended runs (`cron`)
+
+- `--copy helix-to-github|github-to-helix|both|none`: choose the copy direction
+  without the menu.
+- `--yes`: send approved PRs to Helix without the confirmation prompt.
+- `--squash` or `--rebase`: combine PR commits into one commit (`--squash`) or
+  replay them onto the base branch (`--rebase`) on Helix. The default is a merge
+  commit (`--merge`).
+- `--dry-run`: preview planned actions without changing either side.
+
+Without a terminal (such as `cron`, a scheduled background job), `./update.sh`
+copies **Helix -> commercial GitHub** only:
+
+```cron
+0 * * * * /path/to/helix-mirror/update.sh >> ~/helix-mirror.log 2>&1
 ```
 
-Update **only a single repository** without scanning or checking the rest:
-
-```bash
-./update.sh supply-chain-user-interface
-# or name multiple repositories:
-./update.sh --repo supply-chain-user-interface --repo infrastructure
-```
-
-`--repo` (or positional arguments) accepts the Helix repository name,
-`<helix-org>/<repo>`, `falcon-<repo>`, or `GSA/falcon-<repo>`.
-
-`./update.sh` is safe to run anytime or from cron
-(`0 * * * * /path/to/helix-mirror/update.sh >> ~/helix-mirror.log 2>&1`):
-
-- It does **not** scan Helix for new organizations or repositories.
-- It does **not** create new GSA repositories.
-- It verifies that every target mirror is still **private** before syncing.
-- It fast-forwards GSA branches and tags to match Helix without force-pushing,
-  merging, or deleting branches.
-- It makes sure each clone in `~/falcon` fetches **all** GSA branches, so a
-  teammate's branch shows up as `origin/<branch>`.
-- It fast-forwards your local branches in `~/falcon` whose upstream
-  (`origin/<branch>` or `helix/<branch>`) moved ahead. It skips a checked-out
-  branch that has uncommitted changes and prints a note. It never moves a
-  local branch that has commits of its own.
+Unattended runs never send changes to Helix unless you pass
+`--copy github-to-helix --yes`.
 
 ## Working on a repository
 
-Helix is the only source of truth for every mirrored branch. Teammates push
-feature branches and open review pull requests on the `GSA/falcon-*` mirror,
-then an owner/lead promotes the PR to Helix and lands it back to GSA. **Never
-merge a PR directly on `github.com`.**
+Helix is the source of truth for every mirrored branch. **Never merge a PR
+directly on `github.com`.**
 
-`sync-helix-gsa.py` reads `~/.config/helix-mirror/repos.txt` automatically, and
-`--repo` accepts either the Helix name or the `falcon-` mirror name:
+Follow these steps to review and ship a change through the GSA mirror:
+
+1. Push your feature branch to `origin` (the `GSA/falcon-<repo>` mirror).
+2. Open a PR on `github.com`.
+3. Have a teammate approve the current head commit on `github.com`.
+4. Run `helix-sync ship` to send and merge approved PRs on Helix.
+5. Type `y` at the confirmation prompt.
+
+### `helix-sync` commands
 
 ```bash
-# 1. Promote an open GSA mirror PR straight to Helix (no local branch needed):
-/path/to/helix-mirror/sync-helix-gsa.py promote \
-    --repo supply-chain-user-interface --gsa-pr 1
+# Compare both sides and ask what to copy (same as ./update.sh):
+helix-sync
 
-# 2. Merge on Helix (--merge default, or --squash / --rebase), fast-forward
-#    GSA for that repository, and mark the GSA mirror PR merged:
-/path/to/helix-mirror/sync-helix-gsa.py land \
-    --repo supply-chain-user-interface --gsa-pr 1
+# Send and merge approved mirror PRs on Helix (lists them and asks once):
+helix-sync ship
+helix-sync ship my-service --squash
 
-# Fast-forward one repository from Helix:
-/path/to/helix-mirror/sync-helix-gsa.py pull \
-    --repo supply-chain-user-interface
+# Show differences between Helix and GSA without changing anything:
+helix-sync status -v
 
-# Push a branch directly to Helix and keep GSA and ~/falcon/<repo> in step:
-/path/to/helix-mirror/sync-helix-gsa.py push \
-    --repo supply-chain-user-interface --branch my-change --pr
-
-# Check how GSA and Helix differ, without changing anything:
-/path/to/helix-mirror/sync-helix-gsa.py status -v
+# Run inside ~/falcon/<repo> (outside it, add --repo my-service):
+helix-sync promote 12      # send open mirror PR #12 to Helix without merging
+helix-sync land 12         # merge PR #12 on Helix and update the GSA mirror
+helix-sync push --pr       # fast-forward the checked-out branch and open a Helix PR
 ```
 
-`push` works with a branch that you committed in `~/falcon/<repo>` or pushed
-to the GSA mirror from another machine (for example GitHub Desktop). It
-fetches both remotes, then takes the newest commit of the branch from the local
-clone, Helix, and GSA. It fast-forwards Helix and GSA to that commit. It also
-creates or fast-forwards the local branch, unless that branch is checked out
-with uncommitted changes. It never force-pushes. If the branch has different
-commits on different sides, it reports `DIVERGED` and pushes nothing. Merge or
-rebase the branch in `~/falcon/<repo>`, then run `push` again.
+Inside `~/falcon/<repo>`, `promote`, `land`, and `push` detect the repository
+from your current directory. Outside `~/falcon/<repo>`, pass `--repo <name>`.
+
+`push` defaults `--branch` to the checked-out branch. Pass `--branch <name>` for
+a branch that you pushed to the GSA mirror from another computer. `push` fetches
+both remotes. It finds the newest commit across the local clone, Helix, and GSA.
+It fast-forwards Helix, GSA, and the local branch to that commit. It skips any
+checked-out branch that has uncommitted changes. It never force-pushes. If the
+sides have different commits, `push` prints `DIVERGED` and pushes nothing. Merge
+or rebase the branch in `~/falcon/<repo>`, then run `helix-sync push` again.
+
+### Advanced reference: `sync-helix-gsa.py`
+
+`sync-helix-gsa.py` reads `~/.config/helix-mirror/repos.txt` automatically.
+`--repo` accepts the Helix name or the `falcon-` mirror name:
+
+```bash
+# Compare both sides and choose what to copy:
+/path/to/helix-mirror/sync-helix-gsa.py update --repo my-service
+
+# Promote an open GSA mirror PR to Helix (no local branch needed):
+/path/to/helix-mirror/sync-helix-gsa.py promote --repo my-service --gsa-pr 12
+
+# Merge on Helix (--merge default, --squash, or --rebase) and update GSA:
+/path/to/helix-mirror/sync-helix-gsa.py land --repo my-service --gsa-pr 12
+
+# Fast-forward one repository from Helix only:
+/path/to/helix-mirror/sync-helix-gsa.py pull --repo my-service
+
+# Fast-forward a named branch across Helix, GSA, and ~/falcon/<repo>:
+/path/to/helix-mirror/sync-helix-gsa.py push --repo my-service --branch my-change --pr
+
+# Show branch and tag differences without changing anything:
+/path/to/helix-mirror/sync-helix-gsa.py status -v
+```
 
 ---
 
@@ -328,6 +418,8 @@ Override these with environment variables if needed:
 | --- | --- |
 | `HELIX_MIRROR_INTO` | `~/falcon` (where local working clones live) |
 | `HELIX_MIRROR_REPOS` | `~/.config/helix-mirror/repos.txt` |
+| `HELIX_MIRROR_CLI` | `helix-sync` (command link name created by `install.sh`) |
+| `HELIX_MIRROR_BIN` | `~/.local/bin` (directory for the command link) |
 | `HELIX_MIRROR_PREFIX` | `falcon-` |
 | `GITHUB_DEST_ORG` | `GSA` |
 | `HELIX_MIRROR_DEVS_TEAM` | `falcon-devs` (`push` access on mirrors) |
@@ -352,7 +444,8 @@ Override these with environment variables if needed:
 | File | Purpose |
 | --- | --- |
 | `install.sh` | Interactive org/repo setup and initial clone/sync (`--create-mirrors` for admins) |
-| `update.sh` | Fast-forward all selected mirrors, or a single repository (`./update.sh <repo>`) |
+| `helix-sync` | Short command for `update`, `ship`, `status`, `promote`, `land`, and `push` |
+| `update.sh` | Check both sides and copy changes in the chosen direction (`./update.sh [repo]`) |
 | `request-access.sh` | Prints (and, if configured on a private repo, files) a team-access request |
 | `protect-mirrors.sh` | For admins: applies the `helix-mirror-merge-guard` ruleset to mirrors |
 | `common.sh` | Shared configuration and sync/admin helpers |

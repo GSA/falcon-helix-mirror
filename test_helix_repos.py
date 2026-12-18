@@ -174,6 +174,7 @@ if a[:2] == ["repo", "create"]:
     subprocess.run(["git", "init", "-q", "--bare", bare(a[2].split("/")[1])], check=True)
     sys.exit(0)
 if a[:2] == ["repo", "edit"]: sys.exit(0)
+if a[:2] == ["pr", "list"]: print("[]"); sys.exit(0)
 if a[0] != "api": sys.exit("fake gh: unsupported " + " ".join(a))
 a = [x for x in a[1:] if x != "--paginate"]
 if a[:1] == ["-X"]:

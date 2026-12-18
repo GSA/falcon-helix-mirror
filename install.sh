@@ -38,6 +38,13 @@ done
 
 check_prerequisites
 
+mkdir -p "$CLI_BIN_DIR"
+ln -sfn "$KIT_DIR/helix-sync" "$CLI_BIN_DIR/$HELIX_MIRROR_CLI"
+case ":$PATH:" in
+    *":$CLI_BIN_DIR:"*) say "Installed '$HELIX_MIRROR_CLI'. Run it any time to sync." ;;
+    *) say "Installed $CLI_BIN_DIR/$HELIX_MIRROR_CLI. Add $CLI_BIN_DIR to PATH to run '$HELIX_MIRROR_CLI'." ;;
+esac
+
 if [ "$create_mirrors" -eq 1 ]; then
     say "Verifying admin rights in $GITHUB_DEST_HOST/$GITHUB_DEST_ORG"
     python3 "$KIT_DIR/helix_repos.py" check-admin

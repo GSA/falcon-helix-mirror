@@ -640,6 +640,72 @@ class PromoteAndLandTests(_CommandLineBase):
         self.assertEqual(gsa_pr["state"], "MERGED")
         self.assertEqual(self.helix_tip(), self.gsa_tip())
 
+    def approve(self, pr, oid=None):
+        pr["reviews"] = [{
+            "author": {"login": "reviewer"},
+            "state": "APPROVED",
+            "submittedAt": "2026-12-18T15:00:00Z",
+            "commit": {"oid": oid or pr["headRefOid"]},
+        }]
+
+    def test_unattended_update_copies_helix_to_github_but_never_sends_to_helix(self):
+        self.invoke("status")
+        self.commit_upstream("upstream change")
+        self.push_feature_to_gsa("feat/ready", "ready.txt")
+        self.approve(self.open_fake_pr("github.invalid", "GSA/app", "feat/ready"))
+
+        code, output = self.invoke("update")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/ready"))
+
+        # Asking for Helix without --yes and without a terminal still sends nothing.
+        code, output = self.invoke("update", "--copy", "github-to-helix")
+        self.assertEqual(code, 0, output)
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/ready"))
+
+    def test_ship_sends_only_prs_approved_at_their_current_head(self):
+        self.invoke("status")
+        ready_head = self.push_feature_to_gsa("feat/ready", "ready.txt")
+        ready = self.open_fake_pr("github.invalid", "GSA/app", "feat/ready", title="Ready")
+        self.approve(ready)
+        old_head = self.push_feature_to_gsa("feat/stale", "stale.txt", "v1\n")
+        stale = self.open_fake_pr("github.invalid", "GSA/app", "feat/stale", title="Stale")
+        self.approve(stale, oid=old_head)
+        self.push_feature_to_gsa("feat/stale", "stale.txt", "v1\nv2\n")
+        self.push_feature_to_gsa("feat/draft", "draft.txt")
+        draft = self.open_fake_pr("github.invalid", "GSA/app", "feat/draft", title="Draft")
+        draft["isDraft"] = True
+        self.approve(draft)
+
+        code, output = self.invoke("update", "--copy", "github-to-helix", "--yes")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(ready["state"], "MERGED")
+        self.assertTrue(self.bare_is_ancestor(self.helix, ready_head, "refs/heads/master"))
+        self.assertEqual(self.helix_tip(), self.gsa_tip())
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/stale"))
+        self.assertIsNone(self.bare_rev(self.helix, "refs/heads/feat/draft"))
+        self.assertEqual((stale["state"], draft["state"]), ("OPEN", "OPEN"))
+
+    def test_promote_uses_the_clone_the_shell_is_in(self):
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/here", "here.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/here")
+        cfg_dir = self.home / ".config" / "helix-mirror"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "repos.txt").write_text("ORG/app=app\nORG/other=other\n", encoding="utf-8")
+        previous = os.getcwd()
+        os.chdir(self.into / "app")
+        self.addCleanup(os.chdir, previous)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = sync.main([
+                "promote", "--gsa-pr", str(gsa_pr["number"]), "--into", str(self.into),
+                "--source-host", "helix.invalid", "--dest-host", "github.invalid",
+            ])
+        self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+        self.assertIsNotNone(self.bare_rev(self.helix, "refs/heads/feat/here"))
+
 
 class LockAndPreflightTests(unittest.TestCase):
     def test_lock_and_unreachable_preflight(self):

@@ -20,6 +20,9 @@ export GITHUB_DEST_ORG="${GITHUB_DEST_ORG:-GSA}"
 export HELIX_MIRROR_PREFIX="${HELIX_MIRROR_PREFIX:-falcon-}"
 export HELIX_MIRROR_DEVS_TEAM="${HELIX_MIRROR_DEVS_TEAM:-falcon-devs}"
 export HELIX_MIRROR_ADMINS_TEAM="${HELIX_MIRROR_ADMINS_TEAM:-falcon-admins}"
+# Name of the short command that install.sh puts on PATH.
+HELIX_MIRROR_CLI="${HELIX_MIRROR_CLI:-helix-sync}"
+CLI_BIN_DIR="${HELIX_MIRROR_BIN:-$HOME/.local/bin}"
 INTO="${HELIX_MIRROR_INTO:-$HOME/falcon}"
 REPOS_FILE="${HELIX_MIRROR_REPOS:-$HOME/.config/helix-mirror/repos.txt}"
 export HELIX_MIRROR_REPOS="$REPOS_FILE"
@@ -125,6 +128,7 @@ mirror_pending_repos() {
 # sync_mirrors [--repo NAME ...]
 # Checks privacy/source of active (or --repo filtered) mirrors and fast-forwards them.
 # Never discovers new Helix repositories and never creates GSA repositories.
+# SYNC_COMMAND picks the sync-helix-gsa.py command (default pull); SYNC_ARGS adds options.
 sync_mirrors() {
     local status=0 tmp
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/helix-mirror-sync.XXXXXX")"
@@ -136,8 +140,9 @@ sync_mirrors() {
 
     if [ -s "$tmp/mirrored.txt" ]; then
         say "Updating working clones in $INTO and fast-forwarding mirrors from Helix"
-        python3 "$KIT_DIR/sync-helix-gsa.py" pull --repos-file "$tmp/mirrored.txt" \
-            --dest-org "$GITHUB_DEST_ORG" --into "$INTO" || status=1
+        python3 "$KIT_DIR/sync-helix-gsa.py" "${SYNC_COMMAND:-pull}" \
+            --repos-file "$tmp/mirrored.txt" --dest-org "$GITHUB_DEST_ORG" --into "$INTO" \
+            ${SYNC_ARGS[@]+"${SYNC_ARGS[@]}"} || status=1
     fi
 
     echo
