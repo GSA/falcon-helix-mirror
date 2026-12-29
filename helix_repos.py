@@ -195,6 +195,11 @@ def assign_names(existing, discovered, prefix):
     return planned
 
 
+def has_branches(host, org, repo):
+    code, out, _ = run(["git", "ls-remote", "--heads", f"https://{host}/{org}/{repo}.git"])
+    return code == 0 and "refs/heads/" in out
+
+
 def discover_helix(source_host):
     """Return ([(org, repo)], skipped_empty) for every repo the user can see."""
     code, out, err = run(
@@ -216,7 +221,8 @@ def discover_helix(source_host):
         if len(parts) != 3:
             continue
         org, repo, size = parts
-        if size == "0":
+        # GitHub updates size late, and very small repositories can report 0.
+        if size == "0" and not has_branches(source_host, org, repo):
             empty.append(f"{org}/{repo}")
         else:
             repos.append((org, repo))
