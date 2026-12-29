@@ -298,13 +298,20 @@ helix-sync ship my-service --squash
 helix-sync status -v
 
 # Run inside ~/falcon/<repo> (outside it, add --repo my-service):
-helix-sync promote 12      # send open mirror PR #12 to Helix without merging
+helix-sync promote 12      # send open mirror PR #12 and its comments to Helix without merging
 helix-sync land 12         # merge PR #12 on Helix and update the GSA mirror
 helix-sync push --pr       # fast-forward the checked-out branch and open a Helix PR
 ```
 
 Inside `~/falcon/<repo>`, `promote`, `land`, and `push` detect the repository
 from your current directory. Outside `~/falcon/<repo>`, pass `--repo <name>`.
+
+`ship` and `promote` also copy the mirror PR's comments, reviews, and line
+comments to the Helix PR. Each copy names the author and links to the original.
+Your Helix account posts them, and a review copied this way is not a Helix
+approval. To copy comments added after the PR was sent, run
+`helix-sync promote <number>` again; it skips comments already copied. Later
+edits to a copied comment are not copied.
 
 `push` defaults `--branch` to the checked-out branch. Pass `--branch <name>` for
 a branch that you pushed to the GSA mirror from another computer. `push` fetches

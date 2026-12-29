@@ -16,7 +16,8 @@ Commands
     pull     fast-forward GSA branches from Helix; never force, never merge
     push     bring a branch (local or GSA-only) to the same commit on Helix,
              GSA and the local clone; optionally open a Helix PR
-    promote  send an open GSA mirror PR straight to Helix (no local branch)
+    promote  send an open GSA mirror PR and its discussion straight to Helix
+             (no local branch); run it again to copy newer comments
     land     merge a Helix PR, fast-forward GSA, and reconcile the GSA PR
 
 Safety rules this tool will not break:
@@ -1339,6 +1340,101 @@ def _resolve_promote_base(repo, gsa_pr, explicit_base):
     return base, None
 
 
+def _gh_api_items(host, path, jq):
+    """Return every item of a paginated GitHub API list, each reduced by jq."""
+    code, out = gh(["api", "--paginate", path, "--jq", f".[] | {jq} | tojson"], host=host)
+    if code != 0:
+        return None, f"cannot read {path} on {host}: {_last_line(out)}"
+    try:
+        return [json.loads(line) for line in out.splitlines() if line.strip()], None
+    except json.JSONDecodeError as error:
+        return None, f"unexpected JSON for {path} on {host}: {error}"
+
+
+def _gsa_discussion(repo, number):
+    """Comments, reviews with text, and line comments of a GSA PR, oldest first."""
+    fields = "id, url: .html_url, user: (.user.login // \"ghost\"), body: (.body // \"\")"
+    sources = (
+        ("comment", f"issues/{number}/comments", f"{{{fields}, at: .created_at}}"),
+        ("review", f"pulls/{number}/reviews", f"{{{fields}, at: .submitted_at, state}}"),
+        ("line", f"pulls/{number}/comments",
+         f"{{{fields}, at: .created_at, path, line: (.line // .original_line)}}"),
+    )
+    found = []
+    for kind, path, jq in sources:
+        items, error = _gh_api_items(
+            repo.config.dest_host, f"repos/{repo.gsa_slug}/{path}?per_page=100", jq
+        )
+        if error:
+            return None, error
+        found += [dict(item, kind=kind) for item in items if item["body"].strip()]
+    return sorted(found, key=lambda item: item["at"] or ""), None
+
+
+def _comment_marker(item):
+    return f"<!-- helix-mirror:gsa-{item['kind']}={item['id']} -->"
+
+
+def _format_copied_comment(item):
+    what = "commented"
+    if item["kind"] == "review":
+        what = f"reviewed ({item['state'].lower().replace('_', ' ')})"
+    elif item["kind"] == "line":
+        line = f":{item['line']}" if item["line"] else ""
+        what = f"commented on `{item['path']}{line}`"
+    return (
+        f"{_comment_marker(item)}\n_Copied from commercial GitHub: **{item['user']}** {what} "
+        f"on {(item['at'] or '')[:10]} ([original]({item['url']}))_\n\n{item['body']}"
+    )
+
+
+def copy_discussion(repo, gsa_number, helix_number, dry_run=False):
+    """Copy GSA PR comments that the Helix PR does not have yet.
+
+    Returns (copied_count, error). A hidden marker in each copy prevents duplicates.
+    """
+    items, error = _gsa_discussion(repo, gsa_number)
+    if error or not items:
+        return 0, error
+    present = ""
+    if helix_number:
+        existing, error = _gh_api_items(
+            repo.config.source_host,
+            f"repos/{repo.helix_slug}/issues/{helix_number}/comments?per_page=100",
+            "{body}",
+        )
+        if error:
+            return 0, error
+        present = "\n".join(item["body"] or "" for item in existing)
+    missing = [item for item in items if _comment_marker(item) not in present]
+    if dry_run:
+        return len(missing), None
+    for copied, item in enumerate(missing):
+        code, out = gh(
+            ["pr", "comment", str(helix_number), "--repo", repo.helix_slug,
+             "--body", _format_copied_comment(item)],
+            host=repo.config.source_host,
+        )
+        if code != 0:
+            return copied, f"cannot copy {item['url']}: {_last_line(out)}"
+    return len(missing), None
+
+
+def _finish_with_discussion(session, gsa_pr):
+    """Finish a promote. A failed copy is a warning: the PR itself did reach Helix."""
+    args, record = session.args, session.record
+    helix_number = record.get("helix_pr")
+    if helix_number or args.dry_run:
+        copied, error = copy_discussion(session.repo, gsa_pr["number"], helix_number, args.dry_run)
+        record["comments_to_copy" if args.dry_run else "comments_copied"] = copied
+        if copied:
+            log(f"    {'would copy' if args.dry_run else 'copied'} {copied} comment(s) to Helix")
+        if error:
+            log(f"    warning: PR sent, but its discussion was not fully copied ({error}); "
+                f"run 'helix-sync promote {gsa_pr['number']}' to copy the rest")
+    return session.finish(0)
+
+
 def _open_or_reuse_helix_pr(session, gsa_pr, branch, base):
     repo, args = session.repo, session.args
     existing_open, error = repo.helix_prs().list_same_repo(branch, "open")
@@ -1350,7 +1446,7 @@ def _open_or_reuse_helix_pr(session, gsa_pr, branch, base):
         session.record["pull_request"] = "existing"
         session.record["helix_pr"] = current["number"]
         session.record["helix_pr_url"] = current["url"]
-        return session.finish(0)
+        return _finish_with_discussion(session, gsa_pr)
 
     title = args.title if args.title is not None else (gsa_pr.get("title") or branch)
     body = args.body if args.body is not None else (gsa_pr.get("body") or "")
@@ -1366,7 +1462,7 @@ def _open_or_reuse_helix_pr(session, gsa_pr, branch, base):
         pr_number = parse_pr_number(url)
         if pr_number is not None:
             session.record["helix_pr"] = pr_number
-    return session.finish(0)
+    return _finish_with_discussion(session, gsa_pr)
 
 
 def run_promote(args, config, repos):

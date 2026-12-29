@@ -393,6 +393,7 @@ class PromoteAndLandTests(_CommandLineBase):
         sync.PR_SYNC_POLL_DELAYS = (0.0, 0.0)
         self.prs = {}
         self.next_pr = 1
+        self.comment_error = ""
         self.gh_patcher = patch.object(sync, "gh", side_effect=self.fake_gh)
         self.gh_patcher.start()
         self.addCleanup(self.gh_patcher.stop)
@@ -508,6 +509,17 @@ class PromoteAndLandTests(_CommandLineBase):
         def flag(name):
             return args[args.index(name) + 1] if name in args else None
 
+        if args[0] == "api":
+            path = next(a for a in args if a.startswith("repos/"))
+            _, org, name, area, number, kind = path.split("?")[0].split("/")
+            pr = next(p for p in self.prs[(host, f"{org}/{name}")] if p["number"] == int(number))
+            items = {
+                ("issues", "comments"): pr["comments"],
+                ("pulls", "reviews"): pr.get("api_reviews", []),
+                ("pulls", "comments"): pr.get("line_comments", []),
+            }[(area, kind)]
+            return 0, "\n".join(json.dumps(item) for item in items)
+
         slug = flag("--repo")
         self.refresh_repo_prs(host, slug)
         bucket = self.prs.setdefault((host, slug), [])
@@ -560,6 +572,13 @@ class PromoteAndLandTests(_CommandLineBase):
                     self.perform_helix_merge(pr, strategy)
                     return 0, f"Merged #{number}"
             return 1, f"pull request #{number} not found"
+
+        if args[:2] == ["pr", "comment"]:
+            if self.comment_error:
+                return 1, self.comment_error
+            pr = next(p for p in bucket if p["number"] == int(args[2]))
+            pr["comments"].append({"body": flag("--body")})
+            return 0, pr["url"]
 
         if args[:2] == ["pr", "close"]:
             number = int(args[2])
@@ -639,6 +658,40 @@ class PromoteAndLandTests(_CommandLineBase):
         self.assertEqual(json.loads(stdout)[0]["gsa_pr_resolution"], "merged")
         self.assertEqual(gsa_pr["state"], "MERGED")
         self.assertEqual(self.helix_tip(), self.gsa_tip())
+
+    def test_promote_copies_the_discussion_once(self):
+        def item(number, at, body, **extra):
+            return {"id": number, "url": f"https://x/{number}", "user": "dev", "at": at, "body": body, **extra}
+
+        self.invoke("status")
+        self.push_feature_to_gsa("feat/talk", "talk.txt")
+        gsa_pr = self.open_fake_pr("github.invalid", "GSA/app", "feat/talk")
+        number = str(gsa_pr["number"])
+        gsa_pr["comments"] = [item(1, "2026-12-01", "demo output")]
+        gsa_pr["api_reviews"] = [
+            item(1, "2026-12-03", "looks good", state="APPROVED"),
+            item(2, "2026-12-03", "", state="COMMENTED"),
+        ]
+        gsa_pr["line_comments"] = [item(1, "2026-12-02", "rename this", path="a.py", line=4)]
+
+        # A failed copy still sends the PR, says so, and is completed by the next run.
+        self.comment_error = "HTTP 502"
+        code, output = self.invoke("promote", "--gsa-pr", number)
+        self.assertEqual(code, 0, output)
+        self.assertIn("warning:", output)
+        helix_pr = self.helix_pr_for("feat/talk")
+        self.assertEqual(helix_pr["comments"], [])
+
+        self.comment_error = ""
+        gsa_pr["comments"].append(item(9, "2026-12-04", "later note"))
+        for _ in range(2):
+            self.assertEqual(self.invoke("promote", "--gsa-pr", number)[0], 0)
+        bodies = [c["body"] for c in helix_pr["comments"]]
+        self.assertEqual(
+            [body.rsplit("\n", 1)[1] for body in bodies],
+            ["demo output", "rename this", "looks good", "later note"],
+        )
+        self.assertIn("a.py:4", bodies[1])
 
     def approve(self, pr, oid=None):
         pr["reviews"] = [{
