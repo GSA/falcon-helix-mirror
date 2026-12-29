@@ -58,6 +58,21 @@ class HelixReposTests(unittest.TestCase):
                 ],
             )
 
+    def test_discover_adds_size_zero_repo_only_when_it_has_branches(self):
+        def answer(command, env_host=None):
+            if command[0] == "gh":
+                return 0, "FSS19-Cloud\tsmall\t0\nFSS19-Cloud\tempty\t0\n", ""
+            return 0, "abc\trefs/heads/master\n" if "/small.git" in command[-1] else "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repos_file = Path(tmp) / "repos.txt"
+            with patch.object(hr, "run", side_effect=answer):
+                hr.main(["discover", "--repos-file", str(repos_file), "--repo", "FSS19-Cloud/small", "--yes"])
+            self.assertEqual(
+                hr.read_specs(repos_file),
+                [hr.SpecEntry("FSS19-Cloud", "small", "falcon-small", False)],
+            )
+
     def test_plan_sync_vs_create_and_single_repo_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             repos_file = Path(tmp) / "repos.txt"
